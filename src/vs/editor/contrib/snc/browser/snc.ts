@@ -3961,6 +3961,15 @@ function stripConfigComment(lineContent: string): string {
  */
 const RUNNING_LOOP_TABLE_DELAY_MS = 300;
 
+/**
+ * How long a run goes on after its first item before the widgets it hasn't
+ * produced stop being drawn (see SNCController.hideUnreached). Until a run
+ * ends, the last run's widgets stand in for the ones it hasn't got to yet; a
+ * run still going this long may never get to them -- a loop that never ends --
+ * and what they show isn't what this program does.
+ */
+const UNREACHED_ITEMS_DELAY_MS = 300;
+
 /** Identifies a widget within a run: its line and its site on that line. */
 function widgetKey(line: number, visIndex: number): string {
 	return `${line}:${visIndex}`;
@@ -4550,6 +4559,18 @@ export class SNCController extends Disposable implements IEditorContribution {
 	 * draws it anyway, keyed by widget.
 	 */
 	private readonly heldRunningLoopTables = this._register(new DisposableMap<string, IDisposable>());
+	/**
+	 * Widgets, and loops' sliders, left from an earlier run that a run still
+	 * going a while after it started hasn't reached (see hideUnreached): not
+	 * drawn, unless a run gets to them. Kept across runs until one ends, so
+	 * each keystroke on a program that never ends doesn't put them back up
+	 * until its own run has been going a while.
+	 */
+	private readonly unreachedWidgets = new Set<string>();
+	private readonly unreachedLoops = new Set<number>();
+	private readonly hideUnreachedTimer = this._register(new MutableDisposable());
+	/** The newest running table each of those holds back, and the run it is from. */
+	private readonly heldRunningLoopTableHtml = new Map<string, { runId: string; html: string }>();
 	private cursorUpdateTimer: any = null;
 
 	// Focus state for small-mode handling. Default focused line is the cursor
@@ -4673,6 +4694,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 			}
 			this.cancelCurrentRun();
 			this.visualizationItems = [];
+			this.forgetUnreached();
 			this.clearVisualizationWidgets();
 			this.loopSelections = [];
 			this.lastInteractedWidget = null;
@@ -5339,7 +5361,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 			}
 		}
 		if (header === null || header < 1 || header > model.getLineCount()
-			|| !/^(async\s+)?for\b/.test(model.getLineContent(header).trimStart())) {
+			|| !/^((async\s+)?for|while)\b/.test(model.getLineContent(header).trimStart())) {
 			this.explicitFocusedLine = null;
 			this.explicitFocusedLoop = null;
 			return;
@@ -5841,6 +5863,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 				this.debounceTimer = null;
 			}
 			this.visualizationItems = [];
+			this.forgetUnreached();
 			this.clearVisualizationWidgets();
 			this.cancelCurrentRun();
 		}
@@ -6047,29 +6070,108 @@ export class SNCController extends Disposable implements IEditorContribution {
 	 * table replaces it a few milliseconds later. Drawn, it would flash every
 	 * focused cell -- a string being selected in, its search box -- back to text
 	 * and out again on each run, and every mouse move is a run. So while a
-	 * finished table is showing, it stays, and the running one is drawn only if
-	 * no finished one has come by RUNNING_LOOP_TABLE_DELAY_MS: a loop that is
-	 * slow, stuck, or was killed partway. Each running table restarts the wait,
-	 * so runs cancelled one after another never flash it up either.
+	 * table of the loop is showing -- a finished one, or the rows so far of one
+	 * that hasn't ended -- it stays, and the new run's is drawn only if no
+	 * finished one has come by RUNNING_LOOP_TABLE_DELAY_MS: a loop that is
+	 * slow, stuck, or was killed partway. Each new run restarts the wait, so
+	 * runs cancelled one after another never flash it up either. The same run
+	 * sending its table again as the loop goes doesn't put the wait off: it is
+	 * what is drawn when the wait ends -- and, once that run's are showing,
+	 * straight away.
 	 */
 	private htmlToShow(shown: IVisualizationItem, item: IVisualizationItem): string {
 		const key = widgetKey(item.line, item.visIndex);
-		const holding = this.heldRunningLoopTables.has(key);
-		this.heldRunningLoopTables.deleteAndDispose(key);
-		const finishedShowing = holding || (!shown.forLoopRunning && shown.forLoopLine === item.forLoopLine);
-		if (!item.forLoopRunning || !finishedShowing) {
+		const held = this.heldRunningLoopTableHtml.get(key);
+		if (!item.forLoopRunning) {
+			this.heldRunningLoopTables.deleteAndDispose(key);
+			this.heldRunningLoopTableHtml.delete(key);
+			return item.html;
+		}
+		if (held?.runId === item.runId) {
+			held.html = item.html;
+			return shown.html;
+		}
+		const tableShowing = shown.forLoopLine === item.forLoopLine
+			&& !(shown.forLoopRunning && shown.runId === item.runId);
+		if (!held && !tableShowing) {
 			return item.html;
 		}
 		const isThisItem = (v: IVisualizationItem) => v.line === item.line && v.visIndex === item.visIndex;
+		this.heldRunningLoopTableHtml.set(key, { runId: item.runId, html: item.html });
 		this.heldRunningLoopTables.set(key, disposableTimeout(() => {
+			const pending = this.heldRunningLoopTableHtml.get(key);
 			this.heldRunningLoopTables.deleteAndDispose(key);
-			if (this.visualizationItems.some(v => isThisItem(v) && v.forLoopRunning)) {
+			this.heldRunningLoopTableHtml.delete(key);
+			if (pending && this.visualizationItems.some(v => isThisItem(v) && v.forLoopRunning && v.runId === pending.runId)) {
 				this.visualizationItems = this.visualizationItems.map(v =>
-					isThisItem(v) && v.forLoopRunning ? { ...v, html: item.html } : v);
+					isThisItem(v) && v.forLoopRunning && v.runId === pending.runId ? { ...v, html: pending.html } : v);
 				this.updateVisualizationWidgets(this.visualizationItems);
 			}
 		}, RUNNING_LOOP_TABLE_DELAY_MS));
 		return shown.html;
+	}
+
+	/**
+	 * Once the run in flight has gone on UNREACHED_ITEMS_DELAY_MS past its
+	 * first item, the earlier runs' widgets it hasn't produced, and the
+	 * sliders of loops it hasn't got to, stop being drawn. They are kept --
+	 * with their models and queued events -- until a run ends, and drawn
+	 * again by a run that reaches them.
+	 */
+	private scheduleHidingUnreached(runId: string): void {
+		this.hideUnreachedTimer.value = disposableTimeout(() => {
+			if (this.currentRunId !== runId) {
+				return;
+			}
+			for (const item of this.visualizationItems) {
+				const key = widgetKey(item.line, item.visIndex);
+				if (!this.itemsThisRun.has(key)) {
+					this.unreachedWidgets.add(key);
+				}
+			}
+			const reached = this.loopsReachedThisRun();
+			for (const line of this.loopCounts.keys()) {
+				if (!reached.has(line)) {
+					this.unreachedLoops.add(line);
+				}
+			}
+			this.updateVisualizationWidgets(this.visualizationItems);
+		}, UNREACHED_ITEMS_DELAY_MS);
+	}
+
+	/** A run has ended: what it left out is gone (see carryForwardItems). */
+	private forgetUnreached(): void {
+		this.hideUnreachedTimer.clear();
+		this.unreachedWidgets.clear();
+		this.unreachedLoops.clear();
+	}
+
+	/** `items` but those hidden as left from an earlier run (see scheduleHidingUnreached). */
+	private drawnItems(items: IVisualizationItem[]): IVisualizationItem[] {
+		if (!this.unreachedWidgets.size) {
+			return items;
+		}
+		return items.filter(item => {
+			const key = widgetKey(item.line, item.visIndex);
+			return !this.unreachedWidgets.has(key) || this.itemsThisRun.has(key);
+		});
+	}
+
+	/** The header lines of the loops and functions the run in flight has been in. */
+	private loopsReachedThisRun(): Set<number> {
+		const reached = new Set(this.loopCountsThisRun.keys());
+		for (const item of this.visualizationItems) {
+			if (!this.itemsThisRun.has(widgetKey(item.line, item.visIndex))) {
+				continue;
+			}
+			for (const [header] of item.path) {
+				reached.add(header);
+			}
+			if (item.forLoopLine !== undefined) {
+				reached.add(item.forLoopLine);
+			}
+		}
+		return reached;
 	}
 
 	private updateVisualizationWidgets(visualizationData: IVisualizationItem[], stabilizeScroll = true): void {
@@ -6080,6 +6182,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 			this.renderedVersion = this.itemsVersion;
 			return;
 		}
+		visualizationData = this.drawnItems(visualizationData);
 
 		// console.log("visualizationData", visualizationData);
 
@@ -6222,6 +6325,14 @@ export class SNCController extends Disposable implements IEditorContribution {
 					// Incremental update: reuse widgets, just update content
 					let anyChanged = false;
 					for (let i = 0; i < stepItems.length; i++) {
+						// The site may hold a loop's table now and something
+						// else before (an error in its body), or the other way
+						// round: a table lines up with its loop's header.
+						const indentLine = stepItems[i].forLoopLine ?? null;
+						if (existing[i].indentLine !== indentLine) {
+							existing[i].indentLine = indentLine;
+							anyChanged = true;
+						}
 						if (existing[i].updateContent(stepItems[i].html)) {
 							anyChanged = true;
 						}
@@ -6546,7 +6657,8 @@ export class SNCController extends Disposable implements IEditorContribution {
 		if (this.requeuedRunTimer) { return; }
 		this.requeuedRunTimer = setTimeout(() => {
 			this.requeuedRunTimer = null;
-			if (this.isPythonModel() && this.visualizationItems.some(v => v.unhandledEvents?.length)) {
+			if (this.isPythonModel() && this.visualizationItems.some(v =>
+				v.unhandledEvents?.some(e => !v.heldEventIds?.includes(e.id)))) {
 				this.runProgram(this.getProgram(), undefined, 'queued-events');
 			}
 		}, 0);
@@ -7718,7 +7830,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 	}
 
 	/**
-	 * The `for` loops that show as their table, as `[headerLine, lastLine]`:
+	 * The `for` and `while` loops that show as their table, as `[headerLine, lastLine]`:
 	 * every loop that logged one, unless focus is inside it. Focus pinned on a
 	 * loop's own table is not inside it: the table is what is focused. A loop
 	 * nested in one of these is inside its table already, so only the
@@ -7764,13 +7876,15 @@ export class SNCController extends Disposable implements IEditorContribution {
 	 * One slider per loop/def line that ran more than once, unless the loop
 	 * is collapsed into its table (or inside one that is); none elsewhere.
 	 */
-	private updateLoopSliders(collapsedLoops = this.collapsedForLoops(this.visualizationItems)): void {
+	private updateLoopSliders(collapsedLoops = this.collapsedForLoops(this.drawnItems(this.visualizationItems))): void {
 		if (!this.widgetsVisible) {
 			return;
 		}
+		const reached = this.unreachedLoops.size ? this.loopsReachedThisRun() : null;
 		for (const [line, count] of this.loopCounts) {
 			let slider = this.loopSliders.get(line);
-			if (count < 2 || collapsedLoops.some(([start, end]) => line >= start && line <= end)) {
+			if (count < 2 || collapsedLoops.some(([start, end]) => line >= start && line <= end)
+				|| (reached && this.unreachedLoops.has(line) && !reached.has(line))) {
 				if (slider) {
 					slider.dispose();
 					this.loopSliders.delete(line);
@@ -7901,6 +8015,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 			}
 		}
 
+		clearTimeout(this.streamUpdateTimer);
 		this.streamUpdateTimer = null;
 
 		// Ensure we are subscribed to the streaming event once
@@ -7962,6 +8077,10 @@ export class SNCController extends Disposable implements IEditorContribution {
 						// Python is producing output again — clear any stale
 						// spawn-failure toast so the user knows it's resolved.
 						this.dismissPythonSpawnFailureNotification();
+						// A run that has items parsed: the last one's syntax
+						// error is gone, whether or not this one ever ends.
+						this.setSyntaxErrorState(false);
+						this.scheduleHidingUnreached(msg.runId);
 					}
 
 					// Timing: event-target item arrival
@@ -8007,6 +8126,14 @@ export class SNCController extends Disposable implements IEditorContribution {
 					if (!found) {
 						this.visualizationItems = [...this.visualizationItems, item];
 					}
+					// A loop has one table. One under another site or line is
+					// the previous run's -- its body printed something then,
+					// say -- and would otherwise stay until this run ends,
+					// which for a loop that never ends is never.
+					if (item.forLoopLine !== undefined) {
+						this.visualizationItems = this.visualizationItems.filter(v => v.forLoopLine !== item.forLoopLine
+							|| (v.line === item.line && v.visIndex === item.visIndex));
+					}
 
 					// This run is past that widget now, so whatever it didn't
 					// apply needs another run -- events race in just behind the
@@ -8017,13 +8144,16 @@ export class SNCController extends Disposable implements IEditorContribution {
 					this.itemsThisRun.add(widgetKey(msg.item.line, msg.item.visIndex));
 					const isThisItem = (v: IVisualizationItem) =>
 						v.line === msg.item.line && v.visIndex === msg.item.visIndex;
-					const leftover = this.visualizationItems.find(isThisItem)?.unhandledEvents ?? [];
+					// Not the ones a loop's running table holds for its finished
+					// one: those are answered when it comes.
+					const held = new Set(item.heldEventIds ?? []);
+					const leftover = (this.visualizationItems.find(isThisItem)?.unhandledEvents ?? []).filter(e => !held.has(e.id));
 					let droppedEvents: UiEvent[] = [];
 					if (leftover.length) {
 						if (this.runTriggerById.get(msg.runId) === 'queued-events') {
 							droppedEvents = leftover;
 							this.visualizationItems = this.visualizationItems.map(v =>
-								isThisItem(v) ? { ...v, unhandledEvents: [] } : v);
+								isThisItem(v) ? { ...v, unhandledEvents: (v.unhandledEvents ?? []).filter(e => held.has(e.id)) } : v);
 						} else {
 							this.scheduleQueuedEventRun();
 						}
@@ -8070,8 +8200,15 @@ export class SNCController extends Disposable implements IEditorContribution {
 							});
 						}
 
+						// Trailing as well as leading: what arrived in the
+						// meantime is drawn when the window closes. A run that
+						// ends draws it anyway, but a loop that never ends
+						// sends its table and then nothing.
 						this.streamUpdateTimer = setTimeout(() => {
 							this.streamUpdateTimer = null;
+							if (this.renderedVersion !== this.itemsVersion) {
+								this.updateVisualizationWidgets(this.visualizationItems);
+							}
 						}, 16);
 					}
 
@@ -8133,6 +8270,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 						// under the id of the run that warmed it.
 						this.visualizationItems = carryForwardItems(
 							this.visualizationItems, this.currentRunId!, this.resumedFromStep);
+						this.forgetUnreached();
 						this.setSyntaxErrorState(false);
 						// Every model is fresh now: reconcile front-end links against
 						// the models so the chain icon and decorations can't drift.
@@ -8231,6 +8369,7 @@ export class SNCController extends Disposable implements IEditorContribution {
 
 					this.currentRunId = null;
 					this.visualizationItems = [];
+					this.forgetUnreached();
 					this.clearVisualizationWidgets();
 					sncRunsSettled++;
 				}
@@ -8337,6 +8476,8 @@ export class SNCController extends Disposable implements IEditorContribution {
 	override dispose(): void {
 		this.toggleWidgetsButton?.dispose();
 		this.toggleWidgetsButton = null;
+		clearTimeout(this.streamUpdateTimer);
+		this.streamUpdateTimer = null;
 		super.dispose();
 	}
 

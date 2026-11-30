@@ -2681,7 +2681,61 @@ class TestWhileTheLoopRuns(unittest.TestCase):
     def test_a_running_table_draws_the_rows_the_finished_one_last_had(self):
         model = {}
         finished = visualize(table(hidden_rows=4), model)
-        self.assertEqual(visualize(table(rows=(), running=True), model), finished)
+        self.assertEqual(body_rows(visualize(table(rows=(), running=True), model)), body_rows(finished))
+
+    def test_it_says_those_rows_are_the_last_runs(self):
+        model = {}
+        visualize(table(), model)
+        out = visualize(table(rows=(), running=True), model)
+        self.assertEqual(re.findall(r'<div class="for-loop-note[^"]*">([^<]*)</div>', out),
+                         ['Still running · rows from the last run'])
+
+    def test_with_nothing_remembered_it_says_it_is_running(self):
+        out = visualize(table(rows=(), running=True), {})
+        self.assertEqual(re.findall(r'<div class="for-loop-note[^"]*">([^<]*)</div>', out), ['Still running'])
+
+
+class TestALoopThatHasNotEnded(unittest.TestCase):
+    """A loop that runs a while -- or never ends -- sends its table as it goes:
+    the rows so far, still marked running, the last of them the iteration it
+    is in. Past the rows a table keeps, it only says there are more."""
+
+    @staticmethod
+    def _note(out):
+        return re.findall(r'<div class="for-loop-note[^"]*">([^<]*)</div>', out)
+
+    def test_it_draws_its_own_rows_not_the_last_runs(self):
+        model = {}
+        visualize(table(), model)
+        out = visualize(table(rows=(('7', '1'),), values=(), running=True), model)
+        self.assertEqual(iteration_rows(out), [['0', '7', '1']])
+
+    def test_its_last_row_is_the_iteration_it_is_in(self):
+        out = visualize(table(values=(), running=True), {})
+        rows = re.findall(r'<tr([^>]*)>', re.search(r'<tbody>(.*?)</tbody>', out, re.S).group(1))
+        self.assertEqual(['for-loop-row-in-progress' in attrs for attrs in rows], [False, False, True])
+
+    def test_it_says_how_far_it_has_got(self):
+        out = visualize(table(values=(), running=True), {})
+        self.assertEqual(self._note(out), ['Still running · 2 iterations so far'])
+        self.assertEqual(re.findall(r'<div class="tiny-len">([^<]*)</div>', out), ['2 iterations so far'])
+
+    def test_past_the_rows_it_keeps_no_row_is_in_progress_and_the_count_is_open_ended(self):
+        """The count is as of when the table was sent, and the loop has gone
+        on since: it says only that there are more."""
+        out = visualize(table(values=(), running=True, hidden_rows=9), {})
+        self.assertNotIn('for-loop-row-in-progress', out)
+        self.assertEqual(self._note(out), ['Still running · 2+ iterations so far'])
+        self.assertEqual(re.findall(r'<div class="tiny-len">([^<]*)</div>', out), ['2+ iterations so far'])
+
+    def test_its_rows_are_not_remembered_as_the_loops(self):
+        """What a later run draws while it waits is the last finished table's:
+        rows from one that never ended would be passed off as a whole loop."""
+        model = {}
+        visualize(table(), model)
+        visualize(table(rows=(('7', '1'),), values=(), running=True), model)
+        out = visualize(table(rows=(), running=True), model)
+        self.assertEqual(iteration_rows(out), [['0', '1', '1'], ['1', '2', '2']])
 
     def test_remembered_rows_are_matched_to_the_columns_by_label(self):
         model = {}
@@ -4385,3 +4439,65 @@ class TestSavedView(unittest.TestCase):
         self.assertEqual(saved(), ([{'expr': 'person', 'cols': ["$['name']", "$['age']"]}], True))
         visualize(people(), model, cells_of)
         self.assertEqual(saved(), (None, False))
+
+
+def counting(**overrides):
+    """The loop in
+
+        1  count = 0
+        2  while count < 2:
+        3      count += 1
+
+    as the runner logs it on line 3 once it ends. A `while` binds no names,
+    so every column is a statement of its body."""
+    fields = dict(line=2, end_line=3, indent='', body_indent='    ',
+                  columns=(COUNT,), rows=(('1',), ('2',)), values=((1,), (2,)),
+                  targets=(), defined=frozenset({'count'}), body_lines=(3, 3),
+                  init=('0',), keyword='while')
+    fields.update(overrides)
+    return ForLoopTable(**fields)
+
+
+class TestWhileLoops(unittest.TestCase):
+    """A `while` loop's table is a `for` loop's with no names bound: a row per
+    iteration, a column per statement of its body, and the same code written
+    into it -- except what would `continue` past the statements that bring
+    the loop to its end."""
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def tearDown(self):
+        visualizer_utils.set_live_only(False)
+
+    def test_can_visualize(self):
+        self.assertTrue(can_visualize(counting()))
+
+    def test_a_row_per_iteration_under_the_bodys_columns(self):
+        out = visualize(counting(), init_model(counting()))
+        self.assertEqual(header_labels(out), ['itr', 'count += 1'])
+        self.assertEqual(body_rows(out), [['init', '0'], ['0', '1'], ['1', '2']])
+
+    def test_add_column_writes_at_the_end_of_the_body(self):
+        _, cmds = update(key('Enter'), None, adding('doubled = count * 2'), counting())
+        self.assertEqual(cmds, [InsertLines(((3, '    doubled = count * 2'),))])
+
+    def test_the_init_cell_writes_over_the_line_that_set_the_accumulator(self):
+        model, _ = update(click(InitCellClick(col=0, label='count += 1'), detail=2), None, {}, counting())
+        self.assertEqual(model, init_editing(0, '0'))
+        _, cmds = update(key('Enter'), None, init_editing(0, '5'), counting())
+        self.assertEqual(cmds, [ReplaceLines(1, 1, 'count = 5')])
+
+    def test_the_footer_buttons_read_the_bodys_names(self):
+        _, cmds = update(click(ActionButtonClick(action='count')), None, {'search': 'count > 1'}, counting())
+        self.assertEqual(cmds, [InsertLines(((1, 'n_matching = 0'), (3, '    if count > 1:\n        n_matching += 1')))])
+
+    def test_filter_writes_no_continue_that_would_skip_what_ends_the_loop(self):
+        model = {'search': 'count > 1'}
+        self.assertEqual(update(click(ActionButtonClick(action='filter')), None, model, counting())[1], [])
+        self.assertIn('class="action-button dimmed" title="Skip the iterations',
+                      visualize(counting(), {**init_model(counting()), **model}))
+
+    def test_its_iterations_bind_no_names_to_skip_or_stop_at(self):
+        self.assertEqual(update(click(RowActionClick(row=0, action='skip')), None, {}, counting())[1], [])
+        self.assertEqual(update(click(RowActionClick(row=0, action='stop')), None, {}, counting())[1], [])

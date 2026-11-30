@@ -94,6 +94,19 @@ MAX_FOR_TABLE_ROWS = 500
 MAX_FOR_TABLE_CELL_CHARS = 120
 # Bound nested snapshot work before repr/deepcopy or cell visualization.
 MAX_FOR_TABLE_VALUE_ITEMS = 10000
+# Iterations a loop the editor hasn't pinned streams (see _path_selected).
+MAX_STREAMED_ITERATIONS = 1000
+# A loop still going this long after it started sends its table as it goes,
+# and again each time this much longer has passed (see _flush_live_tables).
+# It only decides when the table is drawn: nothing is ever stopped by it.
+LIVE_TABLE_INTERVAL_S = 0.25
+# What the live tables are timed by. The tests substitute a clock of their own.
+_clock: Callable[[], float] = time.monotonic
+# When the next loop's live table is due, or None while none is.
+_live_due: Optional[float] = None
+# The header lines of functions that have been called: their frames are calls,
+# which the stream cap leaves alone (see _path_selected).
+_call_lines: Set[int] = set()
 _current_run_id: str = ""  # Run ID for preload mode, included in item/command messages
 # 1-indexed line whose top-level visualizer should render full-size; everything
 # else gets small=True. None means render everything full (e.g. before the
@@ -562,7 +575,7 @@ def _source_sig(vis, var_and_exp) -> 'list | None':
     return [var_and_exp[0], expr]
 
 
-def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_exp=None, source_span=None, path: Optional[List[List[int]]] = None) -> None:
+def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_exp=None, source_span=None, path: Optional[List[List[int]]] = None, live_step: Optional[int] = None) -> None:
     """
     Log any runtime value for visualization using the custom visualizer system.
 
@@ -583,9 +596,16 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
         path: Where the value was produced, when that isn't where it is being
             logged from: an uncaught error is logged after the loops it was
             raised in have unwound. Defaults to the current context.
+        live_step: A loop's table sent while the loop is still going (see
+            _flush_live_tables), at the step of the one logged as it started.
+            It only redraws that widget: it takes no step of its own -- when
+            it goes out depends on the clock, and a checkpoint 3 run finds
+            every widget by its step -- and it answers no event, writes no
+            code and is no checkpoint's target.
     """
     global execution_step
-    execution_step += 1
+    if live_step is None:
+        execution_step += 1
 
     # A `for` loop's table keeps every iteration, so it reads the value before
     # the pinned-iteration filter below drops it. (An explicit `path` is an
@@ -597,7 +617,8 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
     # editor has pinned to some other iteration means this value isn't shown.
     if path is None:
         path = _current_path()
-    if not _path_selected(path):
+    # The error that ended the run is shown however late in a loop it came.
+    if not _path_selected(path, stream_cap=not isinstance(value, UncaughtError)):
         return
 
     # A warm worker stops here: this is the widget the user is interacting with,
@@ -610,7 +631,7 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
     # target that happens to be (error_line, 0) would otherwise pause inside the
     # error handler and hand back a worker whose only remaining work is to
     # finish erroring. Fall through to the never-reached path instead.
-    if _checkpoint3_target == (line, site) and not isinstance(value, UncaughtError):
+    if live_step is None and _checkpoint3_target == (line, site) and not isinstance(value, UncaughtError):
         _pause_at_checkpoint3(line, site)
 
     visualizers = _visualizers()
@@ -660,7 +681,8 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
     # existed when the run launched. A visualizer the user is interacting with
     # is reached long before the program ends, so this is what lets one run
     # answer a whole gesture instead of one run per event.
-    merge_queued_events()
+    if live_step is None:
+        merge_queued_events()
 
     try:
         item_model_and_events = next((m_e for m_e in models_and_events if m_e.get('line') == line and m_e.get('visIndex') == idx_in_line), {})
@@ -788,7 +810,9 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
     # refuses them too; this is the side that knows not to ask.
     if is_live_only():
         commands = [c for c in commands if type(c).__name__ == 'CopyToClipboard']
-    if config_dirty:
+    if live_step is not None:
+        commands = []
+    elif config_dirty:
         commands.append(SetConfigComment(
             format_config_comment(line_slots) if line_slots is not None else None,
             config_line if config_line != line else None))
@@ -805,7 +829,7 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
     item = {
         "line": line,
         "visIndex": idx_in_line,
-        "execution_step": execution_step,
+        "execution_step": execution_step if live_step is None else live_step,
         "path": path,
         "html": html_content,
         "handledEventIds": handled_event_ids
@@ -833,6 +857,11 @@ def log_value(line: int, value: Any, site: int = 0, eval_in_scope=None, var_and_
         # IVisualizationItem.forLoopRunning).
         if value.running:
             item["forLoopRunning"] = True
+            # The events it holds for the finished one (see
+            # _running_loop_table): unanswered here, but not for retrying.
+            held = [ev['id'] for ev in _held_loop_events.get((line, idx_in_line), []) if 'id' in ev]
+            if held:
+                item["heldEventIds"] = held
     # ...and it keeps the error that ended the run showing under the line that
     # raised it, even inside a loop shown as its table.
     if isinstance(value, UncaughtError):
@@ -893,15 +922,29 @@ def _current_path() -> List[List[int]]:
     return [[id_line, k] for id_line, k in _ctx_stack if k >= 0]
 
 
-def _path_selected(path: List[List[int]]) -> bool:
+def _path_selected(path: List[List[int]], stream_cap: bool = True) -> bool:
     """Whether everything under `path` is what the editor asked to see: each
     pinned loop on it is at its pinned iteration. A recursive function is on
     the path once per activation; the innermost is the one the value belongs
-    to, and the one the pin is checked against."""
+    to, and the one the pin is checked against.
+
+    A loop with no pin is one the editor knows nothing about yet, and every
+    iteration it streams replaces the one before on screen, until the loop
+    ends and reports how many it ran. So past its first
+    MAX_STREAMED_ITERATIONS there is nothing to gain from more, and a long
+    loop -- or one that never ends -- would bury the editor in them. A
+    function's calls aren't cut off: there it is the last call that stays."""
     innermost: Dict[int, int] = {}
     for id_line, k in path:
         innermost[id_line] = k
-    return all(_loop_selections.get(id_line, k) == k for id_line, k in innermost.items())
+    for id_line, k in innermost.items():
+        pinned = _loop_selections.get(id_line)
+        if pinned is not None:
+            if pinned != k:
+                return False
+        elif stream_cap and k >= MAX_STREAMED_ITERATIONS and id_line not in _call_lines:
+            return False
+    return True
 
 
 def _count_key(id_line: int) -> str:
@@ -916,9 +959,9 @@ def loop_enter(id_line: int, table: Optional[Tuple[Any, ...]] = None) -> None:
     resumes where an earlier entry under the same path left off, so a function
     body called twice from one place is call 0 and call 1.
 
-    A `for` also passes the static half of its ForLoopTable (see
-    CodeTransformer.visit_For): `(end_line, site, indent, body_indent,
-    columns, targets, defined, body_lines, source, program)`, where `columns` is the (line,
+    A `for` or `while` also passes the static half of its ForLoopTable (see
+    CodeTransformer._loop_table): `(end_line, site, indent, body_indent,
+    columns, targets, defined, body_lines, source, program, keyword)`, where `columns` is the (line,
     site, fields) of each log site whose value is a column, `fields` its
     ForLoopColumn's, and `body_lines` the body's first and last. Rows are
     recorded only for a loop running under a path the editor is looking at;
@@ -932,11 +975,15 @@ def loop_enter(id_line: int, table: Optional[Tuple[Any, ...]] = None) -> None:
     on input -- still has a table to be fixed from. It goes out before the
     frame is pushed: under the path the one logged at the end (see ctx_exit)
     goes out under, which then replaces it. An event on the table is answered
-    by this one; the one at the end carries its model forward."""
+    by this one; the one at the end carries its model forward.
+
+    A loop still going a while later sends it again as it goes, with its rows
+    so far (see _flush_live_tables): under the same path, at this one's step."""
+    global _live_due
     prev = _ctx_counts.get(_count_key(id_line), {}).get(id_line, 0)
     frame = [id_line, prev - 1]
     if table is not None and _path_selected(_current_path()):
-        end_line, site, indent, body_indent, columns, targets, defined, body_lines, source, program = table
+        end_line, site, indent, body_indent, columns, targets, defined, body_lines, source, program, keyword = table
         for_columns = tuple(ForLoopColumn(*fields) for _, _, fields in columns)
         _for_tables[id(frame)] = {
             "frame": frame,
@@ -950,10 +997,14 @@ def loop_enter(id_line: int, table: Optional[Tuple[Any, ...]] = None) -> None:
                 line=id_line, end_line=end_line, indent=indent, body_indent=body_indent,
                 columns=for_columns, rows=(),
                 targets=tuple(targets), defined=frozenset(defined),
-                body_lines=body_lines, source=tuple(source), program=program, running=True,
+                body_lines=body_lines, source=tuple(source), program=program, running=True, keyword=keyword,
                 **_initial_values(for_columns, sys._getframe(1))),
         }
-        log_value(end_line, _for_tables[id(frame)]["table"], site)
+        entry = _for_tables[id(frame)]
+        log_value(end_line, entry["table"], site)
+        entry.update(path=_current_path(), step=execution_step, cells=0, sent=None, done=False,
+                     due=_clock() + LIVE_TABLE_INTERVAL_S)
+        _live_due = entry["due"] if _live_due is None else min(_live_due, entry["due"])
     _ctx_stack.append(frame)
 
 
@@ -1060,11 +1111,17 @@ def _record_for_table_cell(line: int, site: int, value: Any) -> None:
     text, snapshot = _for_table_snapshot(value)
     cells[col] = text
     table["values"].setdefault(row, [NO_VALUE] * len(table["columns"]))[col] = snapshot
+    table["cells"] += 1
+    # Here as well as at the top of an iteration: one that stays a long time
+    # in a single iteration still shows what it has done in it.
+    if _live_due is not None and _clock() >= _live_due:
+        _flush_live_tables()
 
 
-def _log_for_table(frame: List[int], table: Dict[str, Any]) -> None:
+def _log_for_table(frame: List[int], table: Dict[str, Any], running: bool = False) -> None:
     """Log what the loop that just ended did on its last line, for
-    for_loop_visualizer: a row per iteration it ran."""
+    for_loop_visualizer: a row per iteration it ran. `running`, what one still
+    going has done so far: the last row the iteration it is in."""
     ran = max(frame[1] + 1 - table["first"], 0)
     shown = min(ran, MAX_FOR_TABLE_ROWS)
     empty = (None,) * len(table["columns"])
@@ -1074,23 +1131,79 @@ def _log_for_table(frame: List[int], table: Dict[str, Any]) -> None:
         rows=tuple(tuple(table["rows"][i]) if i in table["rows"] else empty for i in range(shown)),
         values=tuple(tuple(table["values"][i]) if i in table["values"] else no_values for i in range(shown)),
         hidden_rows=ran - shown,
-        running=False)
-    log_value(table["end_line"], value, table["site"])
+        running=running)
+    if running:
+        # Values only once it has finished: the controls that need them wait
+        # for that table (see _running_loop_table).
+        value = dataclasses.replace(value, values=())
+        log_value(table["end_line"], value, table["site"], path=table["path"], live_step=table["step"])
+    else:
+        log_value(table["end_line"], value, table["site"])
+
+
+def _flush_live_tables() -> None:
+    """Send the table of each loop still going whose turn it is, as far as it
+    has got, and set when the next is due.
+
+    Called from the hooks in a loop's body (loop_iter, and as a cell is
+    recorded), so a loop that never ends shows what it is doing -- and every
+    loop it is inside does too. A loop that ends before its first turn sends
+    nothing more than it did. One past the rows a table keeps sends it once
+    more and is done: the rows can't change after that, only the count.
+
+    Not while warming: there is no run to send it to, and the one that
+    arrives sends it from where the loop has got by then (see
+    _restart_live_tables)."""
+    global _live_due
+    now = _clock()
+    due: Optional[float] = None
+    for table in list(_for_tables.values()):
+        if table.get("done", True):
+            continue
+        if now >= table["due"]:
+            frame = table["frame"]
+            ran = frame[1] + 1 - table["first"]
+            state = (frame[1], table["cells"])
+            if _held is None and ran > 0 and state != table["sent"]:
+                table["sent"] = state
+                _log_for_table(frame, table, running=True)
+                if ran > MAX_FOR_TABLE_ROWS:
+                    table["done"] = True
+                    continue
+            table["due"] = _clock() + LIVE_TABLE_INTERVAL_S
+        due = table["due"] if due is None else min(due, table["due"])
+    _live_due = due
+
+
+def _restart_live_tables() -> None:
+    """A warm worker's run has arrived: the loops it is inside send their
+    tables a while from now, as ones just begun would -- the time it waited
+    was the user's, not theirs."""
+    global _live_due
+    _live_due = None
+    for table in _for_tables.values():
+        if not table.get("done", True):
+            table["due"] = _clock() + LIVE_TABLE_INTERVAL_S
+            _live_due = table["due"] if _live_due is None else min(_live_due, table["due"])
 
 
 def loop_iter(id_line: int) -> None:
     """Injected at the top of a loop body (`_snc_loop_iter`): next iteration."""
     if _ctx_stack and _ctx_stack[-1][0] == id_line:
-        _ctx_stack[-1][1] += 1
+        frame = _ctx_stack[-1]
+        frame[1] += 1
         # Recorded as it begins, not only at exit: a recursive call entered
         # before this one exits numbers itself after it.
         counts = _ctx_counts.setdefault(_count_key(id_line), {})
         counts[id_line] = max(counts.get(id_line, 0), _ctx_stack[-1][1] + 1)
+    if _live_due is not None and _clock() >= _live_due:
+        _flush_live_tables()
 
 
 def call_enter(id_line: int) -> None:
     """Injected at the top of a function body (`_snc_call_enter`): a function
     is a loop over its calls, and each call is one iteration."""
+    _call_lines.add(id_line)
     loop_enter(id_line)
     loop_iter(id_line)
 
@@ -1158,7 +1271,10 @@ def runtime_globals() -> Dict[str, Any]:
 
 def _reset_run_state(loop_selections: Optional[Dict[str, int]] = None) -> None:
     global execution_step, _ctx_stack, _ctx_counts, _loop_selections, _run_models, _for_tables, _held_loop_events
+    global _call_lines, _live_due
     execution_step = 0
+    _call_lines = set()
+    _live_due = None
     _ctx_stack = []
     _ctx_counts = {}
     _run_models = {}
@@ -1390,6 +1506,7 @@ def _pause_at_checkpoint3(line: int, site: int) -> None:
     _write_message({"type": "resumed", "run_id": _current_run_id,
                     "line": line, "visIndex": site, "step": step})
     _release_hold()
+    _restart_live_tables()
 
     # Only now: from here the fd carries events for a run already under way,
     # drained when a visualizer is reached.
@@ -1420,7 +1537,7 @@ def _stored_names(target: ast.AST) -> List[str]:
 
 
 def _annotate_for_scopes(statements: List[ast.stmt], defined: FrozenSet[str] = frozenset()) -> Set[str]:
-    """Note on each `for` loop, as `_snc_defined`, the names bound in its
+    """Note on each `for` and `while` loop, as `_snc_defined`, the names bound in its
     scope by the time it ends -- before it, or by it. A step added to the loop
     (see for_loop_visualizer) initializes its accumulator only when it isn't
     one of them. Returns the names `statements` bind.
@@ -1436,7 +1553,7 @@ def _annotate_for_scopes(statements: List[ast.stmt], defined: FrozenSet[str] = f
     bound: Set[str] = set()
     initializers: Dict[str, Tuple[int, int]] = {}
     for node in statements:
-        if isinstance(node, (ast.For, ast.AsyncFor)):
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
             node._snc_initializers = dict(initializers)  # type: ignore[attr-defined]
         # Anything after an initializer that so much as names it -- `x += 1`,
         # `x.append(1)` -- means rewriting it would no longer set the value
@@ -1459,8 +1576,9 @@ def _annotate_for_scopes(statements: List[ast.stmt], defined: FrozenSet[str] = f
         if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             bound.update(name for target in targets for name in _stored_names(target))
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            bound.update(_stored_names(node.target))
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            if not isinstance(node, ast.While):
+                bound.update(_stored_names(node.target))
             bound |= _annotate_for_scopes(node.body, defined | bound)
             node._snc_defined = defined | bound  # type: ignore[attr-defined]
             bound |= _annotate_for_scopes(node.orelse, defined | bound)
@@ -2081,16 +2199,25 @@ class CodeTransformer(ast.NodeTransformer):
                 end_lineno=node.end_lineno if hasattr(node, 'end_lineno') else node.lineno,
                 end_col_offset=node.end_col_offset if hasattr(node, 'end_col_offset') else node.col_offset + 10
             )
-            end_line = node.end_lineno or node.lineno
-            table = (end_line, self._next_site(end_line),
-                     self._line_indent(node.lineno), self._line_indent(node.body[0].lineno),
-                     tuple(columns), tuple(target_names),
-                     tuple(sorted(getattr(node, '_snc_defined', ()))),
-                     (node.body[0].lineno, node.body[-1].end_lineno or node.body[-1].lineno),
-                     tuple(self.source_code.split('\n')[node.lineno - 1:end_line]) if self.source_code else (),
-                     self.source_code)
             return self._wrap_context(node.lineno, '_snc_loop_enter', [new_for], node,
-                                      enter_kwargs={'table': ast.Constant(value=table, **self._loc(node))})
+                                      enter_kwargs={'table': self._loop_table(node, columns, target_names, 'for')})
+
+    def _loop_table(self, node: ast.stmt, columns: List[Tuple[int, int, Tuple[Any, ...]]],
+                    target_names: List[str], keyword: str) -> ast.Constant:
+        """The static half of a loop's ForLoopTable, as the constant
+        loop_enter is passed. Called once its body is transformed: the table's
+        site on the loop's last line is taken after every one the body takes
+        there, so a loop nested inside takes the one before."""
+        body = cast(List[ast.stmt], getattr(node, 'body'))
+        end_line = node.end_lineno or node.lineno
+        table = (end_line, self._next_site(end_line),
+                 self._line_indent(node.lineno), self._line_indent(body[0].lineno),
+                 tuple(columns), tuple(target_names),
+                 tuple(sorted(getattr(node, '_snc_defined', ()))),
+                 (body[0].lineno, body[-1].end_lineno or body[-1].lineno),
+                 tuple(self.source_code.split('\n')[node.lineno - 1:end_line]) if self.source_code else (),
+                 self.source_code, keyword)
+        return ast.Constant(value=table, **self._loc(node))
 
     def _for_body(self, statements: List[ast.stmt], assigned: Set[str],
                   initializers: Dict[str, Tuple[int, int]],
@@ -2213,9 +2340,13 @@ class CodeTransformer(ast.NodeTransformer):
                              accumulator, in_place, init_span, indent=self._line_indent(stmt.lineno))
 
     def visit_While(self, node: ast.While) -> List[ast.stmt]:
-        """Transform while loops: their bodies, and which iteration is running."""
-        new_body = [self._hook_call('_snc_loop_iter', node.lineno, node)]
-        new_body.extend(self._transform_statement_list(node.body))
+        """Transform while loops: their bodies, and which iteration is running.
+
+        A `while` has a table as a `for` does (see visit_For), its columns the
+        statements of its body: it binds no names to be columns of their own."""
+        new_body: List[ast.stmt] = [self._hook_call('_snc_loop_iter', node.lineno, node)]
+        columns: List[Tuple[int, int, Tuple[Any, ...]]] = []
+        new_body.extend(self._for_body(node.body, set(), getattr(node, '_snc_initializers', {}), columns, ()))
         new_orelse = self._transform_statement_list(node.orelse)
 
         new_while = ast.While(
@@ -2227,7 +2358,8 @@ class CodeTransformer(ast.NodeTransformer):
             end_lineno=node.end_lineno if hasattr(node, 'end_lineno') else node.lineno,
             end_col_offset=node.end_col_offset if hasattr(node, 'end_col_offset') else node.col_offset + 10
         )
-        return self._wrap_context(node.lineno, '_snc_loop_enter', [new_while], node)
+        return self._wrap_context(node.lineno, '_snc_loop_enter', [new_while], node,
+                                  enter_kwargs={'table': self._loop_table(node, columns, [], 'while')})
 
     @staticmethod
     def _suspends(node: ast.FunctionDef) -> bool:

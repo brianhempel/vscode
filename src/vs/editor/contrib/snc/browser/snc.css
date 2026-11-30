@@ -2924,6 +2924,12 @@
 	padding: 4px 3px 0;
 }
 
+/* A loop still going: the iteration it is in, not yet finished. */
+.for-loop-visualizer tr.for-loop-row-in-progress > td {
+	font-style: italic;
+	opacity: 0.6;
+}
+
 .list-visualizer tr.row-match {
 	border-left: 2px solid var(--snc-string-color);
 }

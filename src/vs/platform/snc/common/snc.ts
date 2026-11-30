@@ -21,6 +21,13 @@ export interface IVisualizationItem {
 	 */
 	handledEventIds?: number[];
 	/**
+	 * Ids of queued events a loop's running table holds for the finished one:
+	 * they need the values only that one has. Unanswered here but not
+	 * declined, so the editor neither retries them nor drops them -- the
+	 * finished table answers them, and a run superseded first sends them again.
+	 */
+	heldEventIds?: number[];
+	/**
 	 * What the visualizer asked the editor to do while producing this item
 	 * (a NewCode line, a linked-line update, ...). Carried on the item, not
 	 * sent after it: the item retires the events it answered from the queue,
@@ -42,16 +49,18 @@ export interface IVisualizationItem {
 	 */
 	path: LoopPath;
 	/**
-	 * Set on the table a `for` loop logs on its last line -- empty as it
+	 * Set on the table a `for` or `while` loop logs on its last line -- empty as it
 	 * starts, filled in once it ends: the loop's header line. While the cursor is outside the loop, the table is
 	 * shown in place of the loop's body; while it is inside, the body is.
 	 */
 	forLoopLine?: number;
 	/**
-	 * Set on the loop table logged as the loop starts, which has no values
-	 * yet: the finished one replaces it a moment later. Drawn, it would flash
-	 * every focused cell back to its repr on each run, so the editor keeps
-	 * showing the table it had unless the loop takes a while to finish.
+	 * Set on a loop table sent while the loop is still going, which has no
+	 * values: the one logged as the loop starts, with no rows, and -- for a
+	 * loop that takes a while, or never ends -- the ones sent as it goes, with
+	 * its rows so far. The finished one replaces them. Drawn on each run, the
+	 * empty one would flash every focused cell back to its repr, so the editor
+	 * keeps showing the table it had unless the loop takes a while to finish.
 	 */
 	forLoopRunning?: boolean;
 	/**

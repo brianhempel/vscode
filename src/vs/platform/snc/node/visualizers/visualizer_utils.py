@@ -1221,8 +1221,8 @@ NO_VALUE = _NoValue()
 
 @dataclass(frozen=True)
 class ForLoopTable:
-    """What a `for` loop did, logged on its last line once it has finished
-    (and, with no rows yet, as it starts).
+    """What a `for` or `while` loop did, logged on its last line once it has
+    finished (and, with no rows yet, as it starts).
 
     A row per iteration and a column per value the loop computes (see
     ForLoopColumn). A cell is the value's repr when the statement ran -- a
@@ -1232,7 +1232,7 @@ class ForLoopTable:
     The rest is what code written into the loop needs: where it starts and
     ends, how its header and body are indented, the names it binds (what a
     step can be over) and the names already bound by the time it ends (an
-    accumulator that needs no initializer).
+    accumulator that needs no initializer). A `while` binds none.
     """
     line: int
     end_line: int
@@ -1251,6 +1251,10 @@ class ForLoopTable:
     # Per column, an accumulator's value as the loop started, as a repr; None
     # for one with no value yet, and for every other column.
     init: Tuple[Optional[str], ...] = ()
+    # The loop's keyword: 'for', or 'while' -- whose iterations bind nothing,
+    # and whose end is up to its body, so code written into it must not skip
+    # past the rest of an iteration.
+    keyword: str = 'for'
     # The loop's own lines, `line` through `end_line`, as the run read them:
     # what rewriting a stretch of its body -- reordering an `if`'s branches --
     # rebuilds it from.

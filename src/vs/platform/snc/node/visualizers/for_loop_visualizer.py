@@ -11,6 +11,12 @@ reads as what it did rather than as one iteration of it.
     0   | 1       | 1
     1   | 2       | 2
 
+**A `while` loop has the same table** (ForLoopTable.keyword says which). It
+binds no names, so its columns are only its body's statements, and what reads
+the names a `for` binds -- renaming them, Edit Iterable, a row's Skip and Stop
+-- has nothing to read. Filter is off: its `continue` at the top of the body
+would skip whatever brings the loop to its end, and the loop would never end.
+
 **The (+) opens the menu a table's does.** Add Column, then a box per name
 the loop binds, then Show all and Hide all over a box per line of its body --
 the shape of a table's, whose row columns are what every table has and whose
@@ -183,6 +189,16 @@ tally selections, and submitting a bare method call -- wait for the finished
 table. Other controls update the running table and carry their model forward.
 After a value-dependent table action, queued controls wait with it to preserve
 their order. A run that never finishes leaves those events unanswered.
+
+**A loop that hasn't ended sends its rows so far.** One still going a moment
+after it started -- a slow one, or one that never ends -- has the runner send
+its table again every so often, still running, with the rows it has: the
+last is the iteration it is in, marked as such. Once it is past the rows a
+table keeps, it is sent once more and no longer: the count under it says only
+that there are more. A note under a running table says it is still running,
+and whose rows these are. Its rows are only drawn: the controls that need
+values wait for the finished table as before, and they are never remembered
+as the loop's rows of last time.
 
 **Focused by a click, as a table is.** The table only shows while the cursor
 is outside the loop, so a press on it pins focus to the table itself and the
@@ -2520,6 +2536,10 @@ def _action_code_without_index(value: ForLoopTable, model, action: str, eval_in_
     end = _body_end(value)
     above = value.line - 1
     if action == 'filter':
+        if value.keyword == 'while':
+            # A `while` ends by what its body does: a `continue` at its top
+            # would skip that too, and loop forever.
+            return []
         return [InsertLines(((value.body_lines[0] - 1, _guarded(value, condition, 'continue', negate=True)),))]
     if action == 'count':
         name = _unique_name(value, 'n_matching' if condition else 'n_iterations')
@@ -2925,6 +2945,23 @@ def _render_action_buttons(value: ForLoopTable, model, count: int, eval_in_scope
     return ''.join(buttons)
 
 
+def _so_far(value: ForLoopTable) -> str:
+    """How many iterations a loop still running has begun, as of the table
+    it sent. Past the rows a table keeps, the count it sent with them is out
+    of date by the time it is read: it only says there are more."""
+    n = len(value.rows)
+    return f'{n}{"+" if value.hidden_rows else ""} iteration{"" if n == 1 and not value.hidden_rows else "s"} so far'
+
+
+def _running_note(value: ForLoopTable, rows) -> str:
+    """Under a loop's table while the loop hasn't ended: that it hasn't, and
+    whose rows these are -- its own so far, or the last run's while it has
+    none of its own yet."""
+    if value.rows:
+        return f'Still running · {_so_far(value)}'
+    return 'Still running · rows from the last run' if rows else 'Still running'
+
+
 def _render_footer(value: ForLoopTable, model, matches: Optional[List[int]], n_rows: int, hidden_rows: int, eval_in_scope=None) -> str:
     """A focused table's footer, as a table's: the search box and its 1st,
     how many iterations matched, and a tab counting every one the loop ran."""
@@ -2934,6 +2971,7 @@ def _render_footer(value: ForLoopTable, model, matches: Optional[List[int]], n_r
     names = ', '.join(column.subject for column in value.columns if column.subject)
     count = n_rows if matches is None else len(matches)
     ran = n_rows + hidden_rows
+    tiny_len = _so_far(value) if value.running and value.rows else f'{ran} iteration{"" if ran == 1 else "s"}'
     first_tip = ('Pick uses the first match only' if first else 'Pick covers every row') if picking else 'First match only'
     return (f'<div class="search-div toolbar-anchor">'
             f'<div class="search-div-row"><div class="search-replace-container"><div class="search-box-wrapper">'
@@ -2945,9 +2983,9 @@ def _render_footer(value: ForLoopTable, model, matches: Optional[List[int]], n_r
             f'<span class="search-button {"active" if first else "inactive"}" data-tooltip="{first_tip}"'
             f'{_press(FirstMatchToggle()) if model.get('tool') != 'pick' else ''}>{ICONS["match-first"]}</span></span>'
             f'</div></div></div>'
-            f'<div class="search-div-row"><div class="action-buttons">{_render_action_buttons(value, model, count, eval_in_scope, (n_rows, ran) if hidden_rows else None)}'
+            f'<div class="search-div-row"><div class="action-buttons">{_render_action_buttons(value, model, count, eval_in_scope, (n_rows, ran) if hidden_rows and not value.running else None)}'
             f'</div></div>'
-            f'<div class="auxiliary-attributes"><div class="tiny-len">{ran} iteration{"" if ran == 1 else "s"}</div>'
+            f'<div class="auxiliary-attributes"><div class="tiny-len">{tiny_len}</div>'
             f'</div></div>')
 
 
@@ -3852,6 +3890,10 @@ def visualize(value: ForLoopTable, model=None, get_visualizer=None, small=False,
             strs.append('<td></td>')
     strs.append('</tr>')
     has_values = not value.running and len(value.values) == len(rows)
+    # A loop still going sends the rows it has so far (see the runner's
+    # _flush_live_tables): the last is the iteration it is in -- unless it is
+    # past the rows a table keeps, and that one isn't drawn.
+    in_progress = len(rows) - 1 if value.running and value.rows and not value.hidden_rows else None
     gap = _hidden_page(len(rows), model)
     matches = None if small or live_only and not model.get('search') else _matches(value, model, eval_in_scope)
     marked = set(matches) if matches else set()
@@ -3877,9 +3919,12 @@ def visualize(value: ForLoopTable, model=None, get_visualizer=None, small=False,
             if position == gap[0] and expanded_row.span_start:
                 strs.append(_render_load_more_row(gap[1] - gap[0], len(leaves) + 1 + phantom_count, small))
             continue
-        row_class = '' if not marked else (' class="row-match"' if i in marked else ' class="row-dim"')
+        row_classes = [] if not marked else ['row-match' if i in marked else 'row-dim']
         if pick_here:
-            row_class = f' class="pick-row-{_pick_band_for_row(i, first_idx)}"'
+            row_classes = [f'pick-row-{_pick_band_for_row(i, first_idx)}']
+        if i == in_progress:
+            row_classes.append('for-loop-row-in-progress')
+        row_class = f' class="{" ".join(row_classes)}"' if row_classes else ''
         number = expanded_row.key
         if small or live_only:
             strs.append(f'<tr{row_class}><td class="row-index">{number}</td>')
@@ -3937,7 +3982,9 @@ def visualize(value: ForLoopTable, model=None, get_visualizer=None, small=False,
     if not live_only:
         strs.append(_render_add_bar(value, model))
     strs.append('</div>')
-    if hidden_rows:
+    if value.running:
+        strs.append(f'<div class="for-loop-note for-loop-running-note">{_running_note(value, rows)}</div>')
+    elif hidden_rows:
         noun = 'iteration' if hidden_rows == 1 else 'iterations'
         strs.append(f'<div class="for-loop-note">{hidden_rows} more {noun}</div>')
     if not small and not live_only:

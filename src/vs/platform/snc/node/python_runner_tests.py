@@ -10,6 +10,7 @@ import contextlib
 import dataclasses
 import importlib.util
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -2716,6 +2717,15 @@ class TestForLoopTable(unittest.TestCase):
                 self.assertIsNone(tables[1]['model']['row_menu'])
                 self.assertEqual(tables[1]['commands'][0]['edits'], [{'type': 'insert', 'afterLine': after, 'text': text}])
 
+    def test_the_running_table_names_the_events_it_holds_for_the_finished_one(self):
+        """The editor retries what an item didn't answer, and drops what a
+        retry doesn't either: these are answered, just later."""
+        tables = self._replay_table_events('for score in [3, 9, 4]:\n    high = score > 5\n',
+            [("RowActionClick(row=1, action='skip')", {}), ("ColumnToggle(label='high = score > 5')", {})],
+            {'row_menu': 1})
+        self.assertEqual([(t['handledEventIds'], t.get('heldEventIds')) for t in tables],
+                         [([], [0, 1]), ([0, 1], None)])
+
     def test_tally_all_and_ticks_use_the_recorded_order(self):
         source = 'for score in [3, 9, 4, 9, 1]:\n    high = score > 5\n'
         for events, expected in (
@@ -3313,6 +3323,252 @@ class TestForLoopTable(unittest.TestCase):
                 {'type': 'insert', 'afterLine': 4, 'text': 'total = 0'},
                 {'type': 'insert', 'afterLine': 6, 'text': '    total += x'},
             ]}])
+
+
+class TestWhileLoopTable(unittest.TestCase):
+    """A `while` loop logs its table as a `for` does (see TestForLoopTable):
+    once as it starts and once as it ends, on its last line, a row per
+    iteration and a column per statement directly in its body. It binds no
+    names, so none of its columns is one."""
+
+    SRC = (
+        "count = 0\n"
+        "total = 0\n"
+        "while count < 3:\n"
+        "    count += 1\n"
+        "    total += count\n"
+        "\n"
+        "total\n"
+    )
+
+    def _run(self, source_code, loop_selections=None):
+        return TestForLoopTable._run(self, source_code, loop_selections)
+
+    @staticmethod
+    def _labels(table):
+        return tuple(c.label for c in table.columns)
+
+    def test_the_table_is_an_item_on_the_loops_last_line(self):
+        msgs, _ = self._run(self.SRC)
+        # Line 5's own site is the assignment's; the table takes the next.
+        self.assertEqual(TestForLoopTable._table_items(msgs), [(5, 1, [], 3)] * 2)
+        self.assertEqual([m['item'].get('forLoopRunning') for m in msgs.all()
+                          if m.get('type') == 'item' and 'forLoopLine' in m['item']], [True, None])
+
+    def test_the_example_records_a_row_per_iteration(self):
+        from visualizer_utils import ForLoopColumn, ForLoopTable
+        _, tables = self._run(self.SRC)
+        before = ForLoopTable(
+            line=3, end_line=5, indent='', body_indent='    ',
+            columns=(ForLoopColumn('count += 1', span=(4, 4), subject='count', underline=5,
+                                   accumulator=True, init_span=(1, 1), indent='    '),
+                     ForLoopColumn('total += count', span=(5, 5), subject='total', underline=5,
+                                   accumulator=True, init_span=(2, 2), indent='    ')),
+            rows=(),
+            targets=(),
+            defined=frozenset({'count', 'total'}),
+            body_lines=(4, 5),
+            running=True,
+            init=('0', '0'),
+            keyword='while',
+        )
+        self.assertEqual(tables, [before, dataclasses.replace(
+            before, rows=(('1', '1'), ('2', '3'), ('3', '6')), running=False)])
+
+    def test_an_if_in_the_body_is_a_chain_of_columns_and_a_break_ends_the_rows(self):
+        src = (
+            "n = 6\n"
+            "steps = 0\n"
+            "while True:\n"
+            "    if n == 1:\n"
+            "        break\n"
+            "    n = n // 2 if n % 2 == 0 else 3 * n + 1\n"
+            "    steps += 1\n"
+        )
+        _, tables = self._run(src)
+        t = tables[-1]
+        self.assertEqual(self._labels(t), ('if n == 1', 'break', 'n = n // 2 if n % 2 == 0 else 3 * n + 1',
+                                           'steps += 1'))
+        # 6 3 10 5 16 8 4 2 1: eight steps, and a ninth iteration that breaks.
+        self.assertEqual([row[0] for row in t.rows], ['False'] * 8 + ['True'])
+        self.assertEqual(t.rows[-1][2:], (None, None))
+        self.assertEqual(t.rows[-2][2:], ('1', '8'))
+
+    def test_a_loop_nested_in_it_has_a_table_of_its_own(self):
+        src = (
+            "i = 0\n"
+            "while i < 2:\n"
+            "    for j in range(2):\n"
+            "        k = i + j\n"
+            "    i += 1\n"
+        )
+        _, tables = self._run(src)
+        self.assertEqual([(t.line, t.keyword, self._labels(t)) for t in tables if not t.running], [
+            (3, 'for', ('j', 'k = i + j')),
+            (3, 'for', ('j', 'k = i + j')),
+            (2, 'while', ('i += 1',)),
+        ])
+        self.assertEqual(tables[-1].rows, (('1',), ('2',)))
+
+    def test_its_else_is_not_its_body(self):
+        src = (
+            "x = 0\n"
+            "while x < 1:\n"
+            "    x += 1\n"
+            "else:\n"
+            "    y = 5\n"
+        )
+        msgs, tables = self._run(src)
+        self.assertEqual((tables[-1].end_line, tables[-1].body_lines), (5, (3, 3)))
+        self.assertEqual(TestForLoopTable._table_items(msgs), [(5, 1, [], 2)] * 2)
+
+
+class TestStreamCap(unittest.TestCase):
+    """A loop the editor has pinned to no iteration streams only its first
+    MAX_STREAMED_ITERATIONS: past those, every item would only replace the one
+    before it on screen. Without this, a loop that never ends -- or just a
+    long one -- buries the editor in items until the next edit kills the run.
+    Nothing is stopped: the loop runs on, as long as it takes."""
+
+    def setUp(self):
+        self._saved = python_runner.MAX_STREAMED_ITERATIONS
+
+    def tearDown(self):
+        python_runner.MAX_STREAMED_ITERATIONS = self._saved
+
+    def _run(self, source_code, loop_selections=None):
+        return TestForLoopTable._run(self, source_code, loop_selections)
+
+    def test_a_while_streams_only_its_first_iterations_and_runs_to_the_end(self):
+        python_runner.MAX_STREAMED_ITERATIONS = 3
+        msgs, tables = self._run("i = 0\nwhile i < 10:\n    i += 1\nafter = i\n")
+        items = TestLoopIterations._items(msgs.all())
+        self.assertEqual([path for line, _, path, _ in items if line == 3], [[[2, 0]], [[2, 1]], [[2, 2]]])
+        self.assertEqual([value for line, _, _, value in items if line == 4], ['10'])
+        self.assertEqual(len(tables[-1].rows), 10)
+
+    def test_an_unpinned_loop_streams_only_its_first_iterations(self):
+        python_runner.MAX_STREAMED_ITERATIONS = 3
+        msgs, tables = self._run("for i in range(10):\n    x = i\n")
+        self.assertEqual([path for line, _, path, _ in TestLoopIterations._items(msgs.all()) if line == 2],
+                         [[[1, 0]], [[1, 1]], [[1, 2]]])
+        # Its table and its count are still the whole loop's.
+        self.assertEqual(len(tables[-1].rows), 10)
+        self.assertEqual(TestLoopIterations._loops(msgs.all()), [(1, [], 10)])
+
+    def test_a_pinned_iteration_streams_wherever_it_is(self):
+        python_runner.MAX_STREAMED_ITERATIONS = 3
+        msgs, _ = self._run("for i in range(10):\n    x = i\n", loop_selections={'1': 7})
+        self.assertEqual([path for line, _, path, _ in TestLoopIterations._items(msgs.all()) if line == 2],
+                         [[[1, 7]]])
+
+    def test_a_loop_inside_a_late_iteration_is_not_streamed_either(self):
+        python_runner.MAX_STREAMED_ITERATIONS = 2
+        msgs, _ = self._run("for i in range(3):\n    for j in range(1):\n        x = j\n")
+        self.assertEqual([path for line, _, path, _ in TestLoopIterations._items(msgs.all()) if line == 3],
+                         [[[1, 0], [2, 0]], [[1, 1], [2, 0]]])
+
+    def test_a_functions_calls_are_not_cut_off(self):
+        """A function is a loop over its calls, but the editor shows whichever
+        call came last: cutting them off would leave an earlier one showing."""
+        python_runner.MAX_STREAMED_ITERATIONS = 2
+        msgs, _ = self._run("def f(a):\n    b = a\n    return b\nf(0)\nf(1)\nf(2)\nf(3)\n")
+        self.assertEqual([path for line, _, path, _ in TestLoopIterations._items(msgs.all()) if line == 2],
+                         [[[1, 0]], [[1, 1]], [[1, 2]], [[1, 3]]])
+
+
+class TestLiveLoopTables(unittest.TestCase):
+    """A loop still going a moment after it started sends its table as it
+    goes: the rows so far, still running, from the hooks that run in its body
+    -- so a loop that never ends shows what it is doing. Nothing is stopped.
+    Past the rows a table keeps, it is sent once more and no longer.
+
+    These run on a clock of their own, which moves on by a tick each time it
+    is read."""
+
+    def setUp(self):
+        self._saved = (python_runner._clock, python_runner.MAX_FOR_TABLE_ROWS)
+
+    def tearDown(self):
+        python_runner._clock, python_runner.MAX_FOR_TABLE_ROWS = self._saved
+
+    def _ticking(self, tick):
+        ticks = itertools.count(0, tick)
+        python_runner._clock = lambda: next(ticks)
+
+    def _run(self, source_code, loop_selections=None):
+        return TestForLoopTable._run(self, source_code, loop_selections)
+
+    @staticmethod
+    def _table_items(msgs):
+        return [m['item'] for m in msgs.all() if m.get('type') == 'item' and 'forLoopLine' in m['item']]
+
+    def test_a_loop_that_ends_in_no_time_sends_nothing_more(self):
+        self._ticking(0)
+        _, tables = self._run("for i in range(5):\n    x = i\n")
+        self.assertEqual([(t.running, len(t.rows)) for t in tables], [(True, 0), (False, 5)])
+
+    def test_a_slow_one_sends_its_rows_so_far(self):
+        self._ticking(0.1)
+        _, tables = self._run("for i in range(5):\n    x = i\n")
+        live = tables[1:-1]
+        self.assertTrue(live)
+        self.assertTrue(all(t.running and t.rows for t in live))
+        # Each is the start of the finished one: the same rows, the last of
+        # them as far as it had got.
+        for t in live:
+            self.assertEqual(t.rows[:-1], tables[-1].rows[:len(t.rows) - 1])
+        self.assertEqual((tables[-1].running, len(tables[-1].rows)), (False, 5))
+
+    def test_past_the_rows_it_keeps_it_is_sent_once_more_and_then_no_longer(self):
+        python_runner.MAX_FOR_TABLE_ROWS = 3
+        self._ticking(0.1)
+        _, tables = self._run("i = 0\nwhile i < 200:\n    i += 1\n")
+        live = tables[1:-1]
+        self.assertEqual([t.hidden_rows > 0 for t in live], [False] * (len(live) - 1) + [True])
+        self.assertEqual(len(live[-1].rows), 3)
+
+    def test_it_goes_out_as_the_tables_item_without_moving_the_steps_on(self):
+        """The same widget, under the same path, at the step the one logged
+        as the loop starts has: a checkpoint 3 run finds every later widget
+        where it would have been without it."""
+        src = "for i in range(5):\n    x = i\ny = 1\n"
+        self._ticking(0)
+        quiet, _ = self._run(src)
+        self._ticking(0.1)
+        msgs, _ = self._run(src)
+        items = self._table_items(msgs)
+        self.assertGreater(len(items), 2)
+        self.assertEqual({(t['line'], t['visIndex'], json.dumps(t['path'])) for t in items}, {(2, 1, '[]')})
+        self.assertEqual({t['execution_step'] for t in items[:-1]}, {items[0]['execution_step']})
+        after = lambda m: [it['execution_step'] for it in TestPoolWorkerCheckpoint3._items(m.all()) if it['line'] == 3]
+        self.assertEqual(after(msgs), after(quiet))
+
+    def test_a_loop_inside_a_pinned_iteration_goes_out_under_it(self):
+        self._ticking(0.1)
+        msgs, _ = self._run("for j in range(2):\n    for i in range(3):\n        x = i\n", loop_selections={'1': 1})
+        inner = [t for t in self._table_items(msgs) if t['forLoopLine'] == 2]
+        self.assertGreater(len(inner), 2)
+        self.assertEqual({json.dumps(t['path']) for t in inner}, {'[[1, 1]]'})
+
+    def test_an_inner_loop_running_on_sends_the_outer_ones_rows_too(self):
+        self._ticking(0.1)
+        _, tables = self._run("for j in range(3):\n    k = 0\n    while k < 4:\n        k += 1\n")
+        outer = [t for t in tables if t.line == 1]
+        self.assertTrue(any(t.running and t.rows for t in outer))
+
+    def test_a_warm_sends_none(self):
+        """It has no run to send them to, and holds what it would send for
+        the one that arrives -- which is past this loop by then."""
+        self._ticking(0.1)
+        imports, body = split_leading_imports("for i in range(5):\n    x = i\n")
+        try:
+            with capture_stream_messages():
+                python_runner._execute_run(body, '', '', import_code=imports, checkpoint3_target=(99, 0))
+            held = [m['item'] for m in python_runner._held or [] if m.get('type') == 'item']
+        finally:
+            python_runner._held = None
+        self.assertEqual([bool(t.get('forLoopRunning')) for t in held if 'forLoopLine' in t], [True, False])
 
 
 def fake_stdin(test):
