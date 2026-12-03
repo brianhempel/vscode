@@ -2582,12 +2582,13 @@ class TestForLoopTable(unittest.TestCase):
         self.assertEqual([(t['handledEventIds'], len(t.get('commands', []))) for t in tables],
                          [([1], 1), ([], 0)])
 
-    def _replay_table_events(self, source, events, model=None):
-        """Replay against a real loop, including its empty entry log."""
+    def _replay_table_events(self, source, events, model=None, line=2):
+        """Replay against a real loop, including its empty entry log: the
+        table logged on `line`, the loop's last."""
         from visualizer_utils import ForLoopTable
         cached = {'_type_fingerprint': python_runner._type_fingerprint(ForLoopTable(0, 0, '', '', (), ())),
                   '_source_expr_sig': None, **(model or {})}
-        payload = json.dumps([{'line': 2, 'visIndex': 1, 'model': cached, 'events': [
+        payload = json.dumps([{'line': line, 'visIndex': 1, 'model': cached, 'events': [
             {'id': i, 'pythonEventStr': event, 'eventJSON': data}
             for i, (event, data) in enumerate(events)]}])
         imports, body = split_leading_imports(source)
@@ -2598,7 +2599,17 @@ class TestForLoopTable(unittest.TestCase):
                 python_runner._execute_run(body, payload, 'run-1', import_code=imports)
         finally:
             python_runner._source_code = saved
-        return [m['item'] for m in msgs.all() if m.get('type') == 'item' and 'forLoopLine' in m['item']]
+        return [m['item'] for m in msgs.all() if m.get('type') == 'item' and 'forLoopLine' in m['item']
+                and m['item'].get('line', line) == line]
+
+    def test_a_nested_table_opens_full_on_the_finished_table(self):
+        """The table logged as the loop starts has no rows, so no nested
+        table to open: the double-click waits for the finished one."""
+        source = 'for l in [[1, 2], [3]]:\n    for x in l:\n        y = x\n    z = l\n'
+        tables = self._replay_table_events(source, [("NestedTableOpen(row='1', label='for x in l')", {'detail': 2})],
+                                           line=4)
+        self.assertEqual([(t['handledEventIds'], t['model'].get('focused_child')) for t in tables],
+                         [([], None), ([0], '1\x00for x in l')])
 
     def test_a_view_change_rewrites_the_comment_on_the_loops_header_once(self):
         # The table is logged on the loop's last line, twice; its view is

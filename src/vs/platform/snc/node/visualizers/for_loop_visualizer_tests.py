@@ -32,7 +32,9 @@ from for_loop_visualizer import (AddColumnClick, AddMenuDismiss, AddMenuToggle, 
                                  TallyFilterInput, TallyItemToggle, TallySelectAll, TallySelectNone,
                                  TallySortSelect, SubcolExprInput, SubcolHideAll, SubcolShowAll, SubcolToggle,
                                  ActionButtonClick, PickToggle, RowActionClick, RowMenuToggle,
-                                 ToolSelect, ColumnSearchKeyDown, JoinClick, JoinSepInput, JoinSepKeyDown)
+                                 ToolSelect, ColumnSearchKeyDown, JoinClick, JoinSepInput, JoinSepKeyDown,
+                                 AddInnerColumnClick, AddLoopClick, InnerInitCellClick, InitLevelSelect,
+                                 NestedTableOpen, NestedColumnClick, NestedDeleteColumnClick)
 from visualizer_utils import (CHILD_SOURCE_BINDER, NO_VALUE, AddImports, ChildEvent, ForLoopColumn, ForLoopTable,
                               InsertLines, Phantom, ReplaceLines)
 from string_visualizer import CopyToClipboard
@@ -317,8 +319,9 @@ def nested_tables(html_text):
 
 
 def nested_rows(table_html):
-    """The text of each cell of each row of a nested table holding no other."""
-    return [[text_of(c) for c in re.findall(r'<t[hd][^>]*>.*?</t[hd]>', tr)]
+    """The text of each cell of each row of a nested table holding no other,
+    a header's ✕ left out."""
+    return [[text_of(c).replace('✕', '') for c in re.findall(r'<t[hd][^>]*>.*?</t[hd]>', tr)]
             for tr in re.findall(r'<tr[^>]*>.*?</tr>', table_html)]
 
 
@@ -366,11 +369,12 @@ class TestNestedLoop(unittest.TestCase):
         # Drawn by the table, not handed to a visualizer of its own.
         self.assertFalse(any(isinstance(v, ForLoopTable) for v in asked))
 
-    def test_its_header_reads_the_loops_header_and_offers_nothing_to_press(self):
+    def test_its_header_reads_the_loops_header_and_is_edited_through_it(self):
         out = visualize(self.outer(), {})
         header = header_cells(out)[-1]
-        self.assertEqual(text_of(header), 'for x in l')
-        self.assertEqual(events_in(header), [])
+        self.assertEqual(text_of(header).replace('▾', ''), 'for x in l')
+        self.assertEqual(events_in(header), [repr(ColumnClick(1, 'for x in l')),
+                                             repr(ColumnMenuToggle(label='for x in l'))])
         self.assertEqual(reorder_handles(out), [])
 
     def test_a_loop_inside_the_inner_one_nests_again(self):
@@ -387,6 +391,403 @@ class TestNestedLoop(unittest.TestCase):
         out = visualize(self.outer(running=True, values=()), {'last_rows': None})
         self.assertEqual(nested_tables(out), [])
         self.assertEqual([row[-1] for row in iteration_rows(out)], ['2 iterations', '1 iteration'])
+
+
+NESTED_SOURCE = 'total = 0\nfor item in x:\n    for item2 in item:  # inner\n        pass\n'
+
+
+def nested_loop(program=NESTED_SOURCE, outer_rows=2):
+    """The loop in
+
+        1  total = 0
+        2  for item in x:
+        3      for item2 in item:  # inner
+        4          pass
+
+    with an inner loop written into its body, as the runner logs it on line
+    4: each iteration's cell of the inner loop is that loop's own table."""
+    lines = program.splitlines()
+    inner = table(line=3, end_line=len(lines), indent='    ', body_indent='        ', columns=(bound('item2'),),
+                  rows=(('1',), ('2',)), values=((1,), (2,)), targets=('item2',),
+                  defined=frozenset({'total', 'item', 'item2'}), body_lines=(4, len(lines)), init=(None,),
+                  source=tuple(lines[2:]), program=program)
+    loop = ForLoopColumn('for item2 in item', span=(3, len(lines)), indent='    ', loop=True)
+    return table(line=2, end_line=len(lines), columns=(bound('item'), loop),
+                 rows=(('[1, 2]', '2 iterations'),) * outer_rows, values=(([1, 2], inner),) * outer_rows,
+                 targets=('item',), defined=frozenset({'total', 'item', 'item2'}), body_lines=(3, len(lines)),
+                 init=(None, None), source=tuple(lines[1:]), program=program)
+
+
+def applied(program, commands):
+    """`program` with the lines `commands` write applied, last first, as the
+    editor applies each to the file the one before left."""
+    lines = program.splitlines()
+    for command in reversed(commands):
+        if isinstance(command, ReplaceLines):
+            lines[command.first - 1:command.last] = [] if command.text is None else command.text.split('\n')
+        else:
+            for at, text in sorted(command.lines, reverse=True):
+                lines[at:at] = text.split('\n')
+    return '\n'.join(lines) + '\n'
+
+
+class TestNestedLoopIsWrittenFromTheTable(unittest.TestCase):
+    """A loop in the body is written through its column: its header edits
+    the loop's own header, its menu writes beside it or inside it, and each
+    inner table's (+) writes a line at the end of the inner loop's body --
+    over its pass, when that is all there is."""
+
+    LABEL = 'for item2 in item'
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def edit_header(self, text, program=NESTED_SOURCE):
+        t = nested_loop(program)
+        model, _ = update(click(ColumnClick(1, self.LABEL), detail=2), None, {}, t)
+        model, _ = update(typed(text), None, model, t)
+        return update(key('Enter'), None, model, t)
+
+    def write_inside(self, text, program=NESTED_SOURCE, row='0'):
+        t = nested_loop(program)
+        model, _ = update(click(AddInnerColumnClick(line=3, row=row)), None, {}, t)
+        model, _ = update(typed(text), None, model, t)
+        return update(key('Enter'), None, model, t)
+
+    def test_double_clicking_its_header_opens_the_box_on_the_loops_header(self):
+        model, _ = update(click(ColumnClick(1, self.LABEL), detail=2), None, {}, nested_loop())
+        self.assertEqual((model['editing_column'], model['column_input']), (1, 'for item2 in item'))
+        self.assertIn('col-input', header_cells(visualize(nested_loop(), model))[-1])
+
+    def test_enter_writes_over_the_header_keeping_its_colon_and_comment_and_follows_a_renamed_name(self):
+        program = 'total = 0\nfor item in x:\n    for item2 in item:  # inner\n        total += item2\n'
+        model, commands = self.edit_header('for row in item[::-1]', program)
+        self.assertEqual((model['editing_column'], applied(program, commands)),
+                         (None, 'total = 0\nfor item in x:\n    for row in item[::-1]:  # inner\n'
+                                '        total += row\n'))
+
+    def test_a_header_can_become_a_while(self):
+        _, commands = self.edit_header('while total < 3')
+        self.assertEqual(applied(NESTED_SOURCE, commands),
+                         'total = 0\nfor item in x:\n    while total < 3:  # inner\n        pass\n')
+
+    def test_a_header_that_is_no_loop_or_binds_a_name_in_use_leaves_the_box_open(self):
+        for text in ('total = 1', 'for row in', 'for total in item', 'for item in item'):
+            with self.subTest(text=text):
+                model, commands = self.edit_header(text)
+                self.assertEqual((commands, model['editing_column']), ([], 1))
+
+    def test_its_menu_removes_it_writes_beside_it_and_writes_inside_it(self):
+        out = visualize(nested_loop(), {'col_menu': self.LABEL})
+        self.assertEqual(events_in(col_menu_of(out)),
+                         [repr(DeleteColumnClick(col=1, label=self.LABEL)),
+                          repr(InsertColumnClick(col=1, label=self.LABEL, after=False)),
+                          repr(InsertColumnClick(col=1, label=self.LABEL, after=True)),
+                          repr(AddInnerColumnClick(line=3, row=None))])
+
+    def test_its_menu_has_no_search_row_and_so_no_room_kept_for_one(self):
+        menu = col_menu_of(visualize(nested_loop(), {'col_menu': self.LABEL}))
+        self.assertEqual(('col-search-input' in menu, 'col-menu-no-search' in menu), (False, True))
+
+    def test_each_inner_table_has_a_plus_and_the_box_opens_in_the_one_pressed(self):
+        t = nested_loop()
+        self.assertEqual([[e for e in events_in(drawn) if e.startswith('AddInner')]
+                          for drawn in nested_tables_and_bars(visualize(t, {}))],
+                         [[repr(AddInnerColumnClick(line=3, row='0'))], [repr(AddInnerColumnClick(line=3, row='1'))]])
+        model, _ = update(click(AddInnerColumnClick(line=3, row='1')), None, {}, t)
+        self.assertEqual(['col-input' in drawn for drawn in nested_tables_and_bars(visualize(t, model))],
+                         [False, True])
+
+    def test_add_column_inside_from_the_menu_opens_the_box_on_its_header(self):
+        model, _ = update(click(AddInnerColumnClick(line=3, row=None)), None, {}, nested_loop())
+        self.assertIn('col-input', header_cells(visualize(nested_loop(), model))[-1])
+
+    def test_the_first_line_written_inside_goes_over_its_pass(self):
+        model, commands = self.write_inside('total += item2')
+        self.assertEqual((model.get('adding_inner'), commands), (None, [ReplaceLines(4, 4, '        total += item2')]))
+
+    def test_a_line_written_inside_a_body_with_lines_goes_at_its_end(self):
+        program = 'total = 0\nfor item in x:\n    for item2 in item:  # inner\n        total += item2\nend = 1\n'
+        _, commands = self.write_inside('seen = item2', program)
+        self.assertEqual(commands, [InsertLines(((4, '        seen = item2'),))])
+
+    def test_an_expression_alone_is_kept_in_a_name_and_a_broken_line_leaves_the_box_open(self):
+        self.assertEqual(self.write_inside('item2 * 2')[1], [ReplaceLines(4, 4, '        result = item2 * 2')])
+        model, commands = self.write_inside('item2 +')
+        self.assertEqual((commands, model['adding_inner']), ([], {'line': 3, 'row': '0'}))
+
+    def test_nothing_opens_or_is_written_live_only(self):
+        t = nested_loop()
+        visualizer_utils.set_live_only(True)
+        try:
+            opened = [update(click(msg, detail=2), None, {}, t)[0]
+                      for msg in (ColumnClick(1, self.LABEL), AddInnerColumnClick(line=3, row='0'))]
+            written = [update(key('Enter'), None, {**adding('total += item2'), **box}, t)[1]
+                       for box in ({'adding_column': False, 'adding_inner': {'line': 3, 'row': '0'}},
+                                   {'adding_column': False, 'editing_column': 1})]
+            drawn = visualize(t, {})
+        finally:
+            visualizer_utils.set_live_only(False)
+        self.assertEqual(([(m.get('editing_column'), m.get('adding_inner')) for m in opened], written,
+                          'AddInner' in drawn), ([(None, None), (None, None)], [[], []], False))
+
+
+def nested_counting(program, init=None, rows=2):
+    """The loop in `program` -- an outer loop on its second-to-last header,
+    and in its body a loop counting into count2 on its last line:
+
+        1  x = [[1, 2], [3]]
+        2  for item in x:
+        3      for item2 in item:
+        4          count2 += 1
+
+    each iteration's inner table starting count2 from `init` (None: nothing
+    set it, so the run died there)."""
+    lines = program.splitlines()
+    outer = next(n for n, l in enumerate(lines, 1) if l.startswith('for '))
+    inner_line = next(n for n, l in enumerate(lines, 1) if l.startswith('    for '))
+    count = statement('count2 += 1', len(lines), 'count2', accumulator=True, indent='        ')
+    inner = table(line=inner_line, end_line=len(lines), indent='    ', body_indent='        ',
+                  columns=(bound('item2'), count), rows=(('1', '1'),), values=((1, 1),), targets=('item2',),
+                  defined=frozenset({'x', 'item', 'item2', 'count2'}), body_lines=(len(lines), len(lines)),
+                  init=(None, init), source=tuple(lines[inner_line - 1:]), program=program)
+    loop = ForLoopColumn('for item2 in item', span=(inner_line, len(lines)), indent='    ', loop=True)
+    return table(line=outer, end_line=len(lines), columns=(bound('item'), loop),
+                 rows=(('[1, 2]', '1 iteration'),) * rows, values=(([1, 2], inner),) * rows,
+                 targets=('item',), defined=frozenset({'x', 'item', 'item2', 'count2'}),
+                 body_lines=(outer + 1, len(lines)), init=(None, None),
+                 source=tuple(lines[outer - 1:]), program=program)
+
+
+COUNTING = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        count2 += 1\n'
+COUNTED_ONCE = 'x = [[1, 2], [3]]\ncount2 = 5\nfor item in x:\n    for item2 in item:\n        count2 += 1\n'
+COUNTED_EACH = 'x = [[1, 2], [3]]\nfor item in x:\n    count2 = 5\n    for item2 in item:\n        count2 += 1\n'
+
+
+def init_levels(html_text):
+    """The open starting value box's levels: (label, selected, event)."""
+    return [(text_of(label), bool(selected), html.unescape(event)) for selected, event, label in
+            re.findall(r'<span class="for-loop-init-level( selected)?"[^>]*?snc-mouse-down="([^"]*)"[^>]*>(.*?)</span>',
+                       html_text)]
+
+
+class TestNestedStartingValues(unittest.TestCase):
+    """An accumulator in a loop nested in the body starts somewhere: once,
+    above the outermost loop -- one count across every iteration -- or above
+    a loop inside it, starting over each iteration of the loop around that.
+    Its init cell in each inner table is where it is set; the box under it
+    picks the level, once by default."""
+
+    CLICK = InnerInitCellClick(line=3, row='0', label='count2 += 1', name='count2')
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def opened(self, program, row='0'):
+        t = nested_counting(program, init=None if program == COUNTING else '5')
+        line = 3 if program == COUNTING else 4
+        msg = InnerInitCellClick(line=line, row=row, label='count2 += 1', name='count2')
+        return t, update(click(msg, detail=2), None, {}, t)[0]
+
+    def enter(self, program, text, level=None):
+        t, model = self.opened(program)
+        if level is not None:
+            model, _ = update(click(InitLevelSelect(level=level)), None, model, t)
+        model = {**model, 'column_input': text}
+        return update(key('Enter'), None, model, t)
+
+    def test_an_unset_nested_init_cell_says_so_and_a_double_click_opens_it(self):
+        out = visualize(nested_counting(COUNTING), {})
+        first = nested_tables(out)[0]
+        self.assertIn('set…', first)
+        self.assertIn(repr(self.CLICK), events_in(first))
+        _, model = self.opened(COUNTING)
+        self.assertEqual((model['editing_inner_init'], model['column_input']),
+                         ({'line': 3, 'row': '0', 'label': 'count2 += 1', 'name': 'count2', 'level': 2}, ''))
+
+    def test_the_box_opens_in_the_table_pressed_with_its_levels_once_first(self):
+        t, model = self.opened(COUNTING, row='1')
+        drawn = nested_tables_and_bars(visualize(t, model))
+        self.assertEqual(['col-input' in d for d in drawn], [False, True])
+        self.assertEqual([(label, selected) for label, selected, _ in init_levels(drawn[1])],
+                         [('once', True), ('each item', False)])
+
+    def test_enter_sets_it_once_above_the_outermost_loop_by_default(self):
+        self.assertEqual(self.enter(COUNTING, '0')[1], [InsertLines(((1, 'count2 = 0'),))])
+
+    def test_each_item_sets_it_above_the_inner_loop(self):
+        model, commands = self.enter(COUNTING, '0', level=3)
+        self.assertEqual((model.get('editing_inner_init'), commands), (None, [InsertLines(((2, '    count2 = 0'),))]))
+
+    def test_a_value_set_before_either_loop_is_edited_where_it_is(self):
+        for program, level, line, indent in ((COUNTED_ONCE, 3, 2, ''), (COUNTED_EACH, 4, 3, '    ')):
+            with self.subTest(level=level):
+                _, model = self.opened(program)
+                self.assertEqual((model['editing_inner_init']['level'], model['column_input']), (level, '5'))
+                self.assertEqual(self.enter(program, '0')[1], [ReplaceLines(line, line, f'{indent}count2 = 0')])
+
+    def test_picking_the_other_level_moves_it_there(self):
+        self.assertEqual(self.enter(COUNTED_ONCE, '0', level=4)[1],
+                         [InsertLines(((3, '    count2 = 0'),)), ReplaceLines(2, 2, None)])
+        self.assertEqual(self.enter(COUNTED_EACH, '0', level=2)[1],
+                         [ReplaceLines(3, 3, None), InsertLines(((1, 'count2 = 0'),))])
+
+    def test_what_isnt_a_value_leaves_the_box_open(self):
+        model, commands = self.enter(COUNTING, 'count2 =')
+        self.assertEqual((commands, model['editing_inner_init']['line']), ([], 3))
+
+    def test_a_count_added_through_the_inner_plus_opens_its_box_once_back(self):
+        program = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        pass\n'
+        before = nested_loop(program.replace('item2 in item:', 'item2 in item:  # inner'))
+        model, _ = update(click(AddInnerColumnClick(line=3, row='1')), None, {}, before)
+        model, _ = update(typed('count2 += 1'), None, model, before)
+        model, _ = update(key('Enter'), None, model, before)
+        visualize(nested_counting(COUNTING, rows=1), model)
+        self.assertEqual((model.get('editing_inner_init'), model.get('pending_inner_init')),
+                         ({'line': 3, 'row': '0', 'label': 'count2 += 1', 'name': 'count2', 'level': 2}, None))
+
+
+COUNTING_TWO = ('x = [[1, 2], [3]]\ncount2 = 0\nfor item in x:\n    for item2 in item:\n'
+                '        count2 += 1\n        seen = item2\n')
+
+
+def two_statements():
+    """An inner loop of two statements, the count set once above it all:
+
+        1  x = [[1, 2], [3]]
+        2  count2 = 0
+        3  for item in x:
+        4      for item2 in item:
+        5          count2 += 1
+        6          seen = item2
+    """
+    lines = COUNTING_TWO.splitlines()
+    columns = (bound('item2'), statement('count2 += 1', 5, 'count2', accumulator=True, indent='        '),
+               statement('seen = item2', 6, 'seen', indent='        '))
+    inner = table(line=4, end_line=6, indent='    ', body_indent='        ', columns=columns,
+                  rows=(('1', '1', '1'),), values=((1, 1, 1),), targets=('item2',),
+                  defined=frozenset({'x', 'item', 'item2', 'count2', 'seen'}), body_lines=(5, 6),
+                  init=(None, '0', None), source=tuple(lines[3:]), program=COUNTING_TWO)
+    loop = ForLoopColumn('for item2 in item', span=(4, 6), indent='    ', loop=True)
+    return table(line=3, end_line=6, columns=(bound('item'), loop), rows=(('[1, 2]', '1 iteration'),) * 2,
+                 values=(([1, 2], inner),) * 2, targets=('item',),
+                 defined=frozenset({'x', 'item', 'item2', 'count2', 'seen'}), body_lines=(4, 6),
+                 init=(None, None), source=tuple(lines[2:]), program=COUNTING_TWO)
+
+
+def loops_drawn(value):
+    """What draws a cell: the loop visualizer for a loop's table, FakeCell otherwise."""
+    import for_loop_visualizer
+    return for_loop_visualizer if isinstance(value, ForLoopTable) else FakeCell
+
+
+class TestNestedTableAsAFullTable(unittest.TestCase):
+    """A nested table is compact: its cells read, its statements' headers
+    edited on a double-click or taken out by their ✕, its (+) and its init
+    cells. Double-clicking the table anywhere else opens it as a full table
+    in its cell -- the loop's own visualizer, every menu and tool of it --
+    until a press elsewhere puts it away, as a cell's visualizer is."""
+
+    KEY = '0\x00for item2 in item'
+    COUNT = dict(line=4, row='0', col=1, label='count2 += 1')
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def tearDown(self):
+        visualizer_utils.set_live_only(False)
+
+    def test_double_clicking_it_opens_it_as_a_full_table_and_a_single_press_does_not(self):
+        t = two_statements()
+        out = visualize(t, {}, loops_drawn)
+        self.assertIn(repr(NestedTableOpen(row='0', label='for item2 in item')), events_in(nested_tables_and_bars(out)[0]))
+        self.assertIsNone(update(click(NestedTableOpen(row='0', label='for item2 in item')), None, {}, t)[0]
+                          .get('focused_child'))
+        model, _ = update(click(NestedTableOpen(row='0', label='for item2 in item'), detail=2), None, {}, t)
+        self.assertEqual(model['focused_child'], self.KEY)
+        out = visualize(t, model, loops_drawn)
+        full = out[out.index(f'snc-child-key="{html.escape(repr(self.KEY))}"'):]
+        self.assertEqual((full.count('for-loop-visualizer'), repr(AddMenuToggle()) in events_in(full),
+                          len(nested_tables_and_bars(out))), (1, True, 1))
+
+    def test_the_full_table_writes_into_the_inner_loop(self):
+        t = two_statements()
+        model, _ = update(click(NestedTableOpen(row='0', label='for item2 in item'), detail=2), None, {}, t)
+        inner = repr(DeleteColumnClick(col=2, label='seen = item2'))
+        _, commands = update(child(self.KEY, inner), None, model, t, loops_drawn)
+        self.assertEqual(commands, [ReplaceLines(6, 6, None)])
+
+    def test_a_statements_x_in_the_compact_table_takes_it_out(self):
+        t = two_statements()
+        out = nested_tables_and_bars(visualize(t, {}, loops_drawn))[0]
+        self.assertEqual([e for e in events_in(out) if e.startswith('NestedDelete')],
+                         [repr(NestedDeleteColumnClick(**self.COUNT)),
+                          repr(NestedDeleteColumnClick(line=4, row='0', col=2, label='seen = item2'))])
+        self.assertEqual(update(click(NestedDeleteColumnClick(**self.COUNT)), None, {}, t)[1],
+                         [ReplaceLines(5, 5, None)])
+
+    def test_double_clicking_a_statements_header_edits_it_in_its_table(self):
+        t = two_statements()
+        model, _ = update(click(NestedColumnClick(**self.COUNT), detail=2), None, {}, t)
+        self.assertEqual(model['column_input'], 'count2 += 1')
+        drawn = nested_tables_and_bars(visualize(t, model, loops_drawn))
+        self.assertEqual(['col-input' in d for d in drawn], [True, False])
+        model, commands = update(key('Enter'), None, {**model, 'column_input': 'count2 += 2'}, t)
+        self.assertEqual((model.get('editing_nested'), commands), (None, [ReplaceLines(5, 5, '        count2 += 2')]))
+
+    def test_a_press_anywhere_outside_the_full_table_puts_it_back_to_compact(self):
+        t = two_statements()
+        opened, _ = update(click(NestedTableOpen(row='0', label='for item2 in item'), detail=2), None, {}, t)
+        elsewhere = [NestedTableOpen(row='1', label='for item2 in item'), ColumnClick(0, 'item'),
+                     ColumnMenuToggle(label='item'), AddMenuToggle(),
+                     NestedDeleteColumnClick(line=4, row='1', col=2, label='seen = item2')]
+        after = [update(click(msg), None, opened, t, loops_drawn) for msg in elsewhere]
+        self.assertEqual([model.get('focused_child') for model, _ in after], [None] * len(elsewhere))
+        # And still does what it was pressed for.
+        self.assertEqual((after[2][0].get('col_menu'), after[4][1]), ('item', [ReplaceLines(6, 6, None)]))
+
+    def test_a_press_inside_it_or_anything_but_a_press_keeps_it_open(self):
+        t = two_statements()
+        opened, _ = update(click(NestedTableOpen(row='0', label='for item2 in item'), detail=2), None, {}, t)
+        inside = child(self.KEY, repr(ColumnMenuToggle(label='seen = item2')))
+        typing = {'pythonEventStr': "ColumnInput(value='x')", 'eventJSON': {'type': 'input', 'value': 'x'}}
+        self.assertEqual([update(e, None, opened, t, loops_drawn)[0].get('focused_child') for e in (inside, typing)],
+                         [self.KEY, self.KEY])
+
+    def test_what_reads_the_nested_tables_waits_for_the_finished_table(self):
+        """The table logged as the loop starts has no rows, so no nested
+        tables: replayed on it, these would be spent finding nothing."""
+        from for_loop_visualizer import needs_values
+        events = [click(NestedTableOpen(row='0', label='for item2 in item'), detail=2),
+                  click(NestedColumnClick(**self.COUNT), detail=2), click(NestedDeleteColumnClick(**self.COUNT))]
+        box = {'editing_nested': {**self.COUNT}, 'column_input': 'count2 += 2'}
+        self.assertEqual([needs_values(e, {}) for e in events] + [needs_values(key('Enter'), box)],
+                         [True, True, True, True])
+
+    def test_a_broken_line_stays_open_and_live_only_nothing_is_offered(self):
+        t = two_statements()
+        model, _ = update(click(NestedColumnClick(**self.COUNT), detail=2), None, {}, t)
+        model, commands = update(key('Enter'), None, {**model, 'column_input': 'count2 +='}, t)
+        self.assertEqual((commands, model['editing_nested']['col']), ([], 1))
+        visualizer_utils.set_live_only(True)
+        out = visualize(t, {}, loops_drawn)
+        self.assertEqual([e for e in events_in(out) if e.startswith('Nested')], [])
+        self.assertEqual(update(click(NestedDeleteColumnClick(**self.COUNT)), None, {}, t)[1], [])
+
+
+def nested_tables_and_bars(html_text):
+    """Each outermost nested loop table in `html_text` with its (+) bar."""
+    found, depth, start = [], 0, None
+    for m in re.finditer(r'<div class="for-loop-nested-wrap"[^>]*>|</div><!--/nested-->', html_text):
+        if m.group(0) != '</div><!--/nested-->':
+            if depth == 0:
+                start = m.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                found.append(html_text[start:m.end()])
+    return found
 
 
 class TestUpdate(unittest.TestCase):
@@ -578,13 +979,13 @@ class TestAddMenu(unittest.TestCase):
                   rows=(('0', '1', '1', '2'),), init=(None, None, '0', None))
         out = visualize(t, {'add_menu_open': True, 'hidden_columns': ['twice = element * 2']})
         self.assertEqual(menu_rows(out), [
-            ('Add Column', None), ('Add If', None), '--',
+            ('Add Column', None), ('Add If', None), ('Add For Loop', None), '--',
             ('i', True), ('element', True), '--',
             ('Show all', None), ('Hide all', None), '--',
             ('count += 1', True), ('twice = element * 2', False)])
         from for_loop_visualizer import AddIfClick
         self.assertEqual(events_in(menu_of(out)), [
-            repr(AddColumnClick()), repr(AddIfClick()),
+            repr(AddColumnClick()), repr(AddIfClick()), repr(AddLoopClick()),
             repr(ColumnToggle(label='i')), repr(ColumnToggle(label='element')),
             repr(ColumnShowAll()), repr(ColumnHideAll()),
             repr(ColumnToggle(label='count += 1')), repr(ColumnToggle(label='twice = element * 2'))])
@@ -592,7 +993,8 @@ class TestAddMenu(unittest.TestCase):
     def test_a_loop_with_no_statement_of_its_own_has_nothing_under_the_pair(self):
         t = table(columns=(bound('element'),), rows=(('1',),), init=(None,))
         self.assertEqual(menu_rows(visualize(t, {'add_menu_open': True})),
-                         [('Add Column', None), ('Add If', None), '--', ('element', True), '--', ('Show all', None),
+                         [('Add Column', None), ('Add If', None), ('Add For Loop', None), '--', ('element', True),
+                          '--', ('Show all', None),
                           ('Hide all', None)])
 
     def test_the_menu_is_put_away_by_a_click_anywhere_else_and_lights_the_plus(self):
@@ -1565,6 +1967,27 @@ class TestCellCode(unittest.TestCase):
                 self.assertTrue(lines)
                 source = 'for element in ["apple"]:\n    pass\n' + '\n'.join(lines)
                 compile(source, '<test>', 'exec')
+
+    def test_a_loop_written_from_a_cell_binds_names_the_loop_does_not_have(self):
+        t = table(columns=(bound('item'), COUNT), targets=('item',), defined=frozenset({'count', 'item', 'i'}))
+        code = (None, f'for i, item in enumerate({CHILD_SOURCE_BINDER}):\n    if item > 1:')
+        _, cmds = self.wrote('0\x00item', self.PRESS, [code], t)
+        self.assertEqual(cmds, [InsertLines(((2, '    for i2, item2 in enumerate(item):\n'
+                                                  '        if item2 > 1:\n            pass'),))])
+
+    def test_a_list_cell_of_the_loops_own_name_loops_under_a_new_one(self):
+        import table_visualizer
+        t = table(columns=(bound('item'), COUNT), targets=('item',), values=((['a', 'b'], 1),),
+                  rows=(("['a', 'b']", '1'),), defined=frozenset({'count', 'item'}))
+        for action in ('loop_no_idx', 'loop_orig_idx', 'loop_new_idx'):
+            with self.subTest(action=action):
+                _, commands = update(child('0\x00item', f"ActionButtonClick(action={action!r}, copy=False)"),
+                                     None, {'focused_child': '0\x00item'}, t, lambda v: table_visualizer)
+                [line] = [text for c in commands if isinstance(c, InsertLines) for _, text in c.lines]
+                loop = ast.parse(line.strip()).body[0]
+                bound_names = {n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)}
+                self.assertEqual((bound_names & {'item', 'count'}, ast.unparse(loop.iter).endswith('item)')
+                                  or ast.unparse(loop.iter) == 'item'), (set(), True))
 
     def test_array_inside_loop_cell_can_write_another_loop(self):
         import table_visualizer
@@ -2653,7 +3076,8 @@ class TestIfColumnGroups(unittest.TestCase):
 
     def test_the_plus_menu_lists_a_branchs_columns_under_it_as_the_code_reads(self):
         out = visualize(nested(), {**UNFOLDED, 'add_menu_open': True})
-        self.assertEqual(menu_rows(out)[:4], [('Add Column', None), ('Add If', None), '--', ('x', True)])
+        self.assertEqual(menu_rows(out)[:5], [('Add Column', None), ('Add If', None), ('Add For Loop', None), '--',
+                                              ('x', True)])
         self.assertEqual(add_menu_rows(out), [
             ('if x > 4', True, 0), ('if x % 2 == 0', True, 1), ("tag = 'even'", True, 2), ('total += x', True, 1),
             ('else', None, 0), ("tag = 'small'", True, 1), ('done = True', True, 0)])
@@ -3405,6 +3829,51 @@ class TestJoin(unittest.TestCase):
         out = html.unescape(visualize(word_loop(), {'col_menu': 'word', 'submenu': 'join'}))
         self.assertNotIn('JoinClick', out)
         self.assertEqual(update(click(JoinClick(col=0, label='word', sep='')), None, {}, word_loop())[1], [])
+
+
+class TestWritingLoops(unittest.TestCase):
+    """The (+) menu's Add For Loop writes a loop into the body from a box
+    reading `for [x in xs]`: at the end of the body, holding a `pass`, which
+    the loop's own (+) writes over. It comes back as a column whose cells
+    are its tables."""
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def tearDown(self):
+        visualizer_utils.set_live_only(False)
+
+    def test_add_for_loop_puts_the_menu_away_and_opens_a_box_reading_for(self):
+        model, cmds = update(click(AddLoopClick()), None, {'add_menu_open': True}, table())
+        self.assertEqual((model.get('adding_loop'), model.get('add_menu_open'), cmds), (True, None, []))
+        box = header_cells(visualize(table(), model))[-1]
+        self.assertEqual((text_of(box).strip(), re.search(r'placeholder="([^"]*)"', box).group(1)),
+                         ('for', 'x in xs'))
+
+    def test_enter_writes_the_loop_at_the_end_of_the_body_holding_a_pass(self):
+        for text in ('d in range(element)', 'for d in range(element):'):
+            with self.subTest(text=text):
+                model, cmds = update(key('Enter'), None, {'adding_loop': True, 'column_input': text}, table())
+                self.assertEqual((model.get('adding_loop'), cmds),
+                                 (None, [InsertLines(((3, '    for d in range(element):\n        pass'),))]))
+
+    def test_written_into_a_body_that_is_only_a_pass_it_goes_over_it(self):
+        model = {'adding_loop': True, 'column_input': 'd in range(element)'}
+        self.assertEqual(update(key('Enter'), None, model, only_pass())[1],
+                         [ReplaceLines(3, 3, '    for d in range(element):\n        pass')])
+
+    def test_a_loop_that_doesnt_parse_or_binds_a_name_in_use_stays_open_unwritten(self):
+        for text in ('d in', 'd', 'element in range(3)', 'count in range(3)'):
+            with self.subTest(text=text):
+                model = {'adding_loop': True, 'column_input': text}
+                self.assertEqual(update(key('Enter'), None, model, table()), (model, []))
+
+    def test_escape_closes_it_and_live_only_it_neither_opens_nor_writes(self):
+        model, cmds = update(key('Escape'), None, {'adding_loop': True, 'column_input': 'd in x'}, table())
+        self.assertEqual((model.get('adding_loop'), cmds), (None, []))
+        visualizer_utils.set_live_only(True)
+        self.assertIsNone(update(click(AddLoopClick()), None, {}, table())[0].get('adding_loop'))
+        self.assertEqual(update(key('Enter'), None, {'adding_loop': True, 'column_input': 'd in x'}, table())[1], [])
 
 
 class TestWritingIfBranches(unittest.TestCase):

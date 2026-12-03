@@ -2744,6 +2744,30 @@
 	color: var(--vscode-editorWarning-foreground);
 }
 
+/* Under the box setting where a nested loop's accumulator starts: the loops
+   it can be set above, `once` or `each item`, the one picked lit. */
+.for-loop-visualizer .for-loop-init-levels {
+	display: flex;
+	gap: 4px;
+	margin-top: 3px;
+}
+
+.for-loop-visualizer .for-loop-init-level {
+	font-size: 11px;
+	padding: 0 5px;
+	border-radius: 3px;
+	border: 1px solid var(--snc-border-color, #ccc);
+	color: var(--snc-text-muted);
+	cursor: pointer;
+	user-select: none;
+	white-space: nowrap;
+}
+
+.for-loop-visualizer .for-loop-init-level.selected {
+	color: var(--snc-accent);
+	border-color: var(--snc-accent);
+}
+
 /* An `if` chain in a loop: its branches head the columns in them, a header
    row per level of nesting, tinted so they read as code rather than values. */
 .list-visualizer > .snc-tool-and-visualizer > .list-table-scroll > table > thead.col-header-rows > tr > th.for-loop-branch-header {
@@ -2937,6 +2961,33 @@
 
 .for-loop-visualizer table.for-loop-nested {
 	width: 100%;
+}
+
+/* A nested table and its (+), the bar beside it the outer table has too. */
+.for-loop-visualizer .for-loop-nested-wrap {
+	display: flex;
+	align-items: stretch;
+}
+
+.for-loop-visualizer .for-loop-nested-main {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+/* A nested statement's ✕, shown on hover, taking the line out. */
+.for-loop-visualizer .for-loop-nested-delete {
+	margin-left: 4px;
+	font-size: 10px;
+	color: var(--snc-text-muted);
+	cursor: pointer;
+	user-select: none;
+}
+
+.for-loop-visualizer .snc-dropdown-trigger.for-loop-nested-add {
+	display: flex;
+	align-items: center;
+	margin-left: 0;
+	border-radius: 0;
 }
 
 .for-loop-visualizer table.for-loop-nested > thead > tr > th {
