@@ -96,6 +96,9 @@ MAX_FOR_TABLE_CELL_CHARS = 120
 MAX_FOR_TABLE_VALUE_ITEMS = 10000
 # Iterations a loop the editor hasn't pinned streams (see _path_selected).
 MAX_STREAMED_ITERATIONS = 1000
+# The site a loop inside another's body has as a column of the outer one's
+# table: no log call takes it, since the cell is handed over by ctx_exit.
+LOOP_SITE = 'loop'
 # A loop still going this long after it started sends its table as it goes,
 # and again each time this much longer has passed (see _flush_live_tables).
 # It only decides when the table is drawn: nothing is ever stopped by it.
@@ -982,7 +985,10 @@ def loop_enter(id_line: int, table: Optional[Tuple[Any, ...]] = None) -> None:
     global _live_due
     prev = _ctx_counts.get(_count_key(id_line), {}).get(id_line, 0)
     frame = [id_line, prev - 1]
-    if table is not None and _path_selected(_current_path()):
+    # One inside a loop with a table is recorded whatever is pinned: it is a
+    # cell of that table in every iteration (see LOOP_SITE). log_value still
+    # shows only the one under the path the editor is looking at.
+    if table is not None and (_path_selected(_current_path()) or _in_recorded_row()):
         end_line, site, indent, body_indent, columns, targets, defined, body_lines, source, program, keyword = table
         for_columns = tuple(ForLoopColumn(*fields) for _, _, fields in columns)
         _for_tables[id(frame)] = {
@@ -1006,6 +1012,16 @@ def loop_enter(id_line: int, table: Optional[Tuple[Any, ...]] = None) -> None:
                      due=_clock() + LIVE_TABLE_INTERVAL_S)
         _live_due = entry["due"] if _live_due is None else min(_live_due, entry["due"])
     _ctx_stack.append(frame)
+
+
+def _in_recorded_row() -> bool:
+    """Whether the innermost loop running has a table, and is in an
+    iteration it keeps a row for."""
+    if not _ctx_stack:
+        return False
+    frame = _ctx_stack[-1]
+    table = _for_tables.get(id(frame))
+    return table is not None and 0 <= frame[1] - table["first"] < MAX_FOR_TABLE_ROWS
 
 
 def _copy_of(value: Any) -> Any:
@@ -1088,11 +1104,21 @@ def record_cell(line: int, site: int, value: Any) -> None:
         _record_for_table_cell(line, site, value)
 
 
-def _record_for_table_cell(line: int, site: int, value: Any) -> None:
+def _iterations(table: ForLoopTable) -> str:
+    """What a loop's table says, as text, in the cell of the table of the
+    loop it is in: how many iterations it ran."""
+    n = len(table.rows) + table.hidden_rows
+    return f'{n} iteration{"" if n == 1 else "s"}'
+
+
+def _record_for_table_cell(line: int, site: Any, value: Any, text: Optional[str] = None) -> None:
     """Put a just-logged value in its cell of the innermost loop's table, if
     (line, site) is one of its columns. Only the innermost frame is looked at:
     a column is a statement directly in the loop's body, so a value logged
-    from inside a function the body calls belongs to no column of it."""
+    from inside a function the body calls belongs to no column of it.
+
+    `text`, with `value` kept as it is rather than copied: a loop's own
+    table, made for this and never changed after (see LOOP_SITE)."""
     if not _ctx_stack:
         return
     frame = _ctx_stack[-1]
@@ -1108,7 +1134,7 @@ def _record_for_table_cell(line: int, site: int, value: Any) -> None:
     cells = table["rows"].setdefault(row, [None] * len(table["columns"]))
     # The value as it was when the statement ran: a list appended to later
     # must not rewrite the rows before.
-    text, snapshot = _for_table_snapshot(value)
+    text, snapshot = _for_table_snapshot(value) if text is None else (text, value)
     cells[col] = text
     table["values"].setdefault(row, [NO_VALUE] * len(table["columns"]))[col] = snapshot
     table["cells"] += 1
@@ -1118,10 +1144,11 @@ def _record_for_table_cell(line: int, site: int, value: Any) -> None:
         _flush_live_tables()
 
 
-def _log_for_table(frame: List[int], table: Dict[str, Any], running: bool = False) -> None:
+def _log_for_table(frame: List[int], table: Dict[str, Any], running: bool = False) -> ForLoopTable:
     """Log what the loop that just ended did on its last line, for
     for_loop_visualizer: a row per iteration it ran. `running`, what one still
-    going has done so far: the last row the iteration it is in."""
+    going has done so far: the last row the iteration it is in. Returns the
+    table logged."""
     ran = max(frame[1] + 1 - table["first"], 0)
     shown = min(ran, MAX_FOR_TABLE_ROWS)
     empty = (None,) * len(table["columns"])
@@ -1139,6 +1166,7 @@ def _log_for_table(frame: List[int], table: Dict[str, Any], running: bool = Fals
         log_value(table["end_line"], value, table["site"], path=table["path"], live_step=table["step"])
     else:
         log_value(table["end_line"], value, table["site"])
+    return value
 
 
 def _flush_live_tables() -> None:
@@ -1241,7 +1269,9 @@ def ctx_exit(id_line: int, kind: str = 'loop') -> None:
     count = max(frame[1] + 1, counts.get(id_line, 0))
     counts[id_line] = count
     if table is not None and table["frame"] is frame:
-        _log_for_table(frame, table)
+        finished = _log_for_table(frame, table)
+        # Its cell in the table of the loop it is in, if it is one's column.
+        _record_for_table_cell(id_line, LOOP_SITE, finished, _iterations(finished))
     path = _current_path()
     if not _path_selected(path):
         return
@@ -2239,6 +2269,12 @@ class CodeTransformer(ast.NodeTransformer):
             if isinstance(stmt, ast.If):
                 new_body.extend(self._for_if(stmt, assigned, initializers, columns, path, stmt.lineno, 0))
                 continue
+            if isinstance(stmt, (ast.For, ast.While)):
+                # A loop inside is a column whose cell is its own table, which
+                # ctx_exit hands over under LOOP_SITE as the loop ends.
+                columns.append((stmt.lineno, LOOP_SITE, dataclasses.astuple(ForLoopColumn(
+                    self._loop_header(stmt), (stmt.lineno, stmt.end_lineno or stmt.lineno),
+                    path=path, indent=self._line_indent(stmt.lineno), loop=True))))
             column = self._for_column(stmt, assigned, initializers)
             assigned.update(n.id for n in ast.walk(stmt)
                             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
@@ -2302,6 +2338,14 @@ class CodeTransformer(ast.NodeTransformer):
 
         return self._transform_if(
             node, lambda body: self._for_body(body, set(assigned), initializers, columns, here), transform_orelse)
+
+    def _loop_header(self, node: ast.stmt) -> str:
+        """A loop's header as its column reads it, whitespace collapsed and
+        with no colon: `for x in l`, `while n > 0`."""
+        if isinstance(node, ast.For):
+            target, iterable = self._source_segment(node.target), self._source_segment(node.iter)
+            return ' '.join(f'for {target} in {iterable}'.split())
+        return ' '.join(f'while {self._source_segment(cast(ast.While, node).test)}'.split())
 
     def _for_column(self, stmt: ast.stmt, assigned: Set[str],
                     initializers: Dict[str, Tuple[int, int]]) -> Optional[ForLoopColumn]:

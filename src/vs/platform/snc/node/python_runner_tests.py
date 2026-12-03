@@ -46,7 +46,7 @@ from python_runner import (
     user_facing_traceback,
 )
 # python_runner puts the built-in visualizers on the path.
-from visualizer_utils import (py_exp_attrs, AddImports, UncaughtError,
+from visualizer_utils import (py_exp_attrs, AddImports, UncaughtError, NO_VALUE,
                               save_slots_at_path,
                               format_config_comment, config_sig)
 
@@ -2551,7 +2551,7 @@ class TestForLoopTable(unittest.TestCase):
         )
         _, tables = self._run(src)
         self.assertEqual([(t.line, tuple(c.span for c in t.columns), t.body_lines) for t in tables[-2:]],
-                         [(2, (None, (3, 5)), (3, 5)), (1, (None,), (2, 5))])
+                         [(2, (None, (3, 5)), (3, 5)), (1, (None, (2, 5)), (2, 5))])
 
     def test_the_empty_table_is_logged_before_the_body_runs(self):
         """Ahead of everything the body logs, so a run killed partway through
@@ -3014,8 +3014,9 @@ class TestForLoopTable(unittest.TestCase):
                                                    (3, 1, [[1, 1]], 2), (3, 1, [[1, 1]], 2),
                                                    (3, 2, [], 1)])
         self.assertEqual(tables[4].rows, (('0', '0'), ('1', '1'), ('2', '2')))
-        # The outer loop's columns are its own: `y` is not directly in its body.
-        self.assertEqual(self._labels(tables[-1]), ('i',))
+        # The outer loop's columns are its own: `y` is not directly in its
+        # body, and the inner loop, which is, is one column.
+        self.assertEqual(self._labels(tables[-1]), ('i', 'for j in range(3)'))
         msgs, tables = self._run(src, {'1': 1})
         self.assertEqual(self._table_items(msgs), [(3, 2, [], 1), (3, 1, [[1, 1]], 2), (3, 1, [[1, 1]], 2), (3, 2, [], 1)])
 
@@ -3325,6 +3326,77 @@ class TestForLoopTable(unittest.TestCase):
             ]}])
 
 
+class TestNestedLoopTable(unittest.TestCase):
+    """A loop directly in another loop's body -- or in a branch there -- is a
+    column of the outer loop's table, whose cell in each iteration is the
+    inner loop's own finished table for that iteration."""
+
+    SRC = (
+        "l_of_ls = [[1, 2, 3], [4, 5, 6]]\n"
+        "total = 0\n"
+        "for l in l_of_ls:\n"
+        "    for x in l:\n"
+        "        total += x\n"
+    )
+
+    def _run(self, source_code, loop_selections=None):
+        return TestForLoopTable._run(self, source_code, loop_selections)
+
+    @staticmethod
+    def _outer(tables, line=3):
+        return [t for t in tables if t.line == line and not t.running][-1]
+
+    def test_the_inner_loop_is_a_column_of_the_outer_table(self):
+        from visualizer_utils import ForLoopColumn
+        _, tables = self._run(self.SRC)
+        outer = self._outer(tables)
+        self.assertEqual(outer.columns, (ForLoopColumn('l', subject='l'),
+                                         ForLoopColumn('for x in l', span=(4, 5), indent='    ', loop=True)))
+
+    def test_each_iteration_holds_the_inner_loops_table_for_it(self):
+        _, tables = self._run(self.SRC)
+        outer = self._outer(tables)
+        inner = [row[1] for row in outer.values]
+        self.assertEqual([(t.line, t.rows, t.init, t.running) for t in inner],
+                         [(4, (('1', '1'), ('2', '3'), ('3', '6')), (None, '0'), False),
+                          (4, (('4', '10'), ('5', '15'), ('6', '21')), (None, '6'), False)])
+        self.assertEqual([row[1] for row in outer.rows], ['3 iterations', '3 iterations'])
+
+    def test_every_iterations_inner_table_is_kept_with_the_outer_loop_pinned(self):
+        _, tables = self._run(self.SRC, loop_selections={'3': 1})
+        outer = self._outer(tables)
+        self.assertEqual([row[1].rows[0] for row in outer.values], [('1', '1'), ('4', '10')])
+
+    def test_a_loop_in_a_branch_and_a_while_are_columns_too(self):
+        src = (
+            "for i in range(3):\n"
+            "    if i > 0:\n"
+            "        n = i\n"
+            "        while n:\n"
+            "            n -= 1\n"
+        )
+        _, tables = self._run(src)
+        outer = self._outer(tables, line=1)
+        self.assertEqual([(c.label, c.loop) for c in outer.columns],
+                         [('i', False), ('if i > 0', False), ('n = i', False), ('while n', True)])
+        self.assertEqual([row[3].rows if row[3] is not NO_VALUE else None for row in outer.values],
+                         [None, (('0',),), (('1',), ('0',))])
+        self.assertEqual([row[3] for row in outer.rows], [None, '1 iteration', '2 iterations'])
+
+    def test_three_deep_nests_twice(self):
+        src = (
+            "for a in [[[1, 2]], [[3]]]:\n"
+            "    for b in a:\n"
+            "        for c in b:\n"
+            "            d = c\n"
+        )
+        _, tables = self._run(src)
+        outer = self._outer(tables, line=1)
+        middle = outer.values[0][1]
+        self.assertEqual([c.label for c in middle.columns], ['b', 'for c in b'])
+        self.assertEqual(middle.values[0][1].rows, (('1', '1'), ('2', '2')))
+
+
 class TestWhileLoopTable(unittest.TestCase):
     """A `while` loop logs its table as a `for` does (see TestForLoopTable):
     once as it starts and once as it ends, on its last line, a row per
@@ -3406,9 +3478,9 @@ class TestWhileLoopTable(unittest.TestCase):
         self.assertEqual([(t.line, t.keyword, self._labels(t)) for t in tables if not t.running], [
             (3, 'for', ('j', 'k = i + j')),
             (3, 'for', ('j', 'k = i + j')),
-            (2, 'while', ('i += 1',)),
+            (2, 'while', ('for j in range(2)', 'i += 1')),
         ])
-        self.assertEqual(tables[-1].rows, (('1',), ('2',)))
+        self.assertEqual(tables[-1].rows, (('2 iterations', '1'), ('2 iterations', '2')))
 
     def test_its_else_is_not_its_body(self):
         src = (

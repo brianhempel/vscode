@@ -242,6 +242,15 @@ dash, as anywhere. Lines down the table mark where a chain starts and ends.
 A condition has no line of its own, so its menu keeps only what reads its
 values, and Insert Right, which writes at the top of its branch.
 
+**A loop in the body is a column too** -- directly in it, or in a branch.
+Its header reads as the loop's does (`for x in l`, `while n`), and its cell
+in each iteration is that loop's own table for the iteration: its headers,
+its init row and a row per inner iteration, drawn inside the outer row, the
+outer row's other cells beside the middle of it. A loop inside that one
+nests again. The runner keeps every iteration's inner table, whichever one
+the editor has pinned. For now it is only read: its header opens no box and
+no menu, it has no ⣿, and nothing in the inner table can be pressed.
+
 **A chain's ▾ opens its menu.** The ▾ on its `if` -- or on the chain,
 folded -- opens Collapse (or Expand), Add Elif, Add Else and Remove, which
 takes out the whole chain (leaving a `pass` when nothing else would be left
@@ -3378,7 +3387,9 @@ def _render_header(value: ForLoopTable, model, col: int, live_only: bool, span_a
         inner = f'<span class="col-name for-loop-cond-label" data-tooltip="{html.escape(_text(label))}">cond</span>'
         if not live_only:
             inner += _render_menu_trigger(value, model, col, get_visualizer)
-    elif live_only:
+    elif live_only or column.loop:
+        # A loop's header is its own lines: nothing in a one-line box or a
+        # column's menu fits it yet.
         inner = _render_label(column)
     elif column.span is None:
         inner = (f'<span class="col-name" snc-unfocused-clickable '
@@ -3558,6 +3569,11 @@ def _render_leaf(value: ForLoopTable, model, i: int, col: int, sub: Optional[str
         return f'<td class="list-table-cell{classes}"{_col_attrs(model, leaf)}>{said}</td>'
     if column.cond and text is not None:
         classes += ' for-loop-cond-true' if _truthy(value, int(str(i).split('.')[0]), col) else ' for-loop-cond-false'
+    if column.loop and has_values and sub is None:
+        inner = _cell_value(value, i, col, None)
+        if isinstance(inner, ForLoopTable):
+            return (f'<td class="list-table-cell for-loop-nested-cell{classes}"{_col_attrs(model, leaf, clip=False)}>'
+                    f'{_render_nested(inner)}</td>')
     if not has_values:
         return _render_cell(model, leaf, text if sub is None else None, classes)
     try:
@@ -3590,6 +3606,42 @@ def _render_leaf(value: ForLoopTable, model, i: int, col: int, sub: Optional[str
         return f'<td class="list-table-cell{classes}"{_col_attrs(model, leaf)}>{error_html(e)}</td>'
     return (f'<td class="list-table-cell{classes}"{_col_attrs(model, leaf)}>'
             f'{wrap_child_prefix(key)}{drawn}{wrap_child_suffix}</td>')
+
+
+def _render_nested(value: ForLoopTable) -> str:
+    """A loop inside another's body, as its table for one iteration of the
+    outer loop: its headers, its init row and a row per iteration, each cell
+    its repr. Read-only -- nothing in it is pressed or written from -- and a
+    loop inside it nested again."""
+    value = _distinct_labels(value)
+    strs = ['<table class="for-loop-nested"><thead><tr><th class="col-header">itr</th>']
+    strs += [f'<th class="col-header for-loop-col"><span class="col-name">{_render_label(column)}</span></th>'
+             for column in value.columns]
+    strs.append('</tr></thead><tbody><tr class="for-loop-init-row"><td class="row-index">init</td>')
+    for col, column in enumerate(value.columns):
+        init = _init_of(value, col) if column.accumulator and column.subject else None
+        strs.append('<td class="list-table-cell"></td>' if init is None else
+                    f'<td class="list-table-cell"><span class="snc-code">{html.escape(init)}</span></td>')
+    strs.append('</tr>')
+    for i, row in enumerate(value.rows):
+        strs.append(f'<tr><td class="row-index">{i}</td>')
+        for col, column in enumerate(value.columns):
+            text = row[col] if col < len(row) else None
+            inner = _cell_value(value, i, col, None) if column.loop else None
+            if column.path and cell_skipped(value, i, col):
+                strs.append('<td class="list-table-cell for-loop-skipped"></td>')
+            elif column.placeholder:
+                strs.append('<td class="list-table-cell"></td>')
+            elif isinstance(inner, ForLoopTable):
+                strs.append(f'<td class="list-table-cell for-loop-nested-cell">{_render_nested(inner)}</td>')
+            else:
+                strs.append(_render_cell({}, column.label, text))
+        strs.append('</tr>')
+    strs.append('</tbody></table>')
+    if value.hidden_rows:
+        noun = 'iteration' if value.hidden_rows == 1 else 'iterations'
+        strs.append(f'<div class="for-loop-note">{value.hidden_rows} more {noun}</div>')
+    return ''.join(strs)
 
 
 def _hidden_page(n_rows: int, model) -> Optional[Tuple[int, int]]:

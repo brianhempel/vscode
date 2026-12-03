@@ -1197,6 +1197,10 @@ class ForLoopColumn:
     # waiting to be written over, a print -- so the branch is drawn and can be
     # found. It has no value to show.
     placeholder: bool = False
+    # A loop directly in the body -- or in a branch of it -- labeled by its
+    # header (`for x in l`, `while n`) and spanning all its lines: its cell
+    # is that loop's own ForLoopTable for the iteration it ran in.
+    loop: bool = False
 
 
 class _NoValue:

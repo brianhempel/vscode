@@ -2924,6 +2924,35 @@
 	padding: 4px 3px 0;
 }
 
+/* A loop inside the body: each iteration's cell holds that loop's own table,
+   flush with the cell, so its rows read as the outer row split up. The outer
+   row's other cells sit beside the middle of it. */
+.for-loop-visualizer td.for-loop-nested-cell {
+	padding: 0;
+}
+
+.for-loop-visualizer tr:has(> td.for-loop-nested-cell) > td {
+	vertical-align: middle;
+}
+
+.for-loop-visualizer table.for-loop-nested {
+	width: 100%;
+}
+
+.for-loop-visualizer table.for-loop-nested > thead > tr > th {
+	background: var(--snc-table-header-bg);
+	text-align: left;
+}
+
+/* Its outer edges are the cell's own. */
+.for-loop-visualizer table.for-loop-nested > * > tr > :last-child {
+	border-right-width: 0;
+}
+
+.for-loop-visualizer table.for-loop-nested > tbody > tr:last-child > td {
+	border-bottom-width: 0;
+}
+
 /* A loop still going: the iteration it is in, not yet finished. */
 .for-loop-visualizer tr.for-loop-row-in-progress > td {
 	font-style: italic;

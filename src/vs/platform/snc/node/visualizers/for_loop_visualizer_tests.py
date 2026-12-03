@@ -301,6 +301,94 @@ class TestVisualize(unittest.TestCase):
                 self.assertEqual(events_in(out), [])
 
 
+def nested_tables(html_text):
+    """Each outermost nested loop table in `html_text`, as its markup."""
+    found, depth, start = [], 0, None
+    for m in re.finditer(r'<table class="for-loop-nested">|</table>', html_text):
+        if m.group(0) != '</table>':
+            if depth == 0:
+                start = m.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                found.append(html_text[start:m.end()])
+    return found
+
+
+def nested_rows(table_html):
+    """The text of each cell of each row of a nested table holding no other."""
+    return [[text_of(c) for c in re.findall(r'<t[hd][^>]*>.*?</t[hd]>', tr)]
+            for tr in re.findall(r'<tr[^>]*>.*?</tr>', table_html)]
+
+
+class TestNestedLoop(unittest.TestCase):
+    """A loop in the body is a column whose cell, in each iteration, is the
+    inner loop's own table, drawn inside it: read-only, for now.
+
+        1  total = 0
+        2  for l in [[1, 2], [3]]:
+        3      for x in l:
+        4          total += x
+    """
+
+    @staticmethod
+    def inner(rows, values, start):
+        return table(line=3, end_line=4, indent='    ', body_indent='        ',
+                     columns=(bound('x'), statement('total += x', 4, 'total', accumulator=True, init_span=(1, 1))),
+                     rows=rows, values=values, targets=('x',), body_lines=(4, 4),
+                     init=(None, repr(start)), init_values=(NO_VALUE, start))
+
+    LOOP = ForLoopColumn('for x in l', span=(3, 4), indent='    ', loop=True)
+
+    def outer(self, **overrides):
+        firsts = self.inner((('1', '1'), ('2', '3')), ((1, 1), (2, 3)), 0)
+        seconds = self.inner((('3', '6'),), ((3, 6),), 3)
+        fields = dict(line=2, end_line=4, columns=(bound('l'), self.LOOP),
+                      rows=(('[1, 2]', '2 iterations'), ('[3]', '1 iteration')),
+                      values=(([1, 2], firsts), ([3], seconds)),
+                      targets=('l',), body_lines=(3, 4), init=(None, None))
+        fields.update(overrides)
+        return table(**fields)
+
+    def test_each_iterations_cell_is_the_inner_loops_table(self):
+        asked = []
+
+        def get_visualizer(value):
+            asked.append(value)
+            raise LookupError(value)
+
+        out = visualize(self.outer(), {}, get_visualizer)
+        firsts, seconds = nested_tables(out)
+        self.assertEqual(nested_rows(firsts), [['itr', 'x', 'total += x'], ['init', '', '0'],
+                                               ['0', '1', '1'], ['1', '2', '3']])
+        self.assertEqual(nested_rows(seconds), [['itr', 'x', 'total += x'], ['init', '', '3'], ['0', '3', '6']])
+        # Drawn by the table, not handed to a visualizer of its own.
+        self.assertFalse(any(isinstance(v, ForLoopTable) for v in asked))
+
+    def test_its_header_reads_the_loops_header_and_offers_nothing_to_press(self):
+        out = visualize(self.outer(), {})
+        header = header_cells(out)[-1]
+        self.assertEqual(text_of(header), 'for x in l')
+        self.assertEqual(events_in(header), [])
+        self.assertEqual(reorder_handles(out), [])
+
+    def test_a_loop_inside_the_inner_one_nests_again(self):
+        innermost = table(line=4, end_line=5, columns=(bound('y'),), rows=(('7',),), values=((7,),),
+                          targets=('y',), body_lines=(5, 5), init=(None,))
+        middle = table(line=3, end_line=5, columns=(bound('x'), ForLoopColumn('for y in x', span=(4, 5), loop=True)),
+                       rows=(('[7]', '1 iteration'),), values=(([7], innermost),), targets=('x',),
+                       body_lines=(4, 5), init=(None, None))
+        out = visualize(self.outer(rows=(('[[7]]', '1 iteration'),), values=(([[7]], middle),)), {})
+        [drawn] = nested_tables(out)
+        self.assertEqual(nested_rows(nested_tables(drawn[1:])[0]), [['itr', 'y'], ['init', ''], ['0', '7']])
+
+    def test_while_its_loop_runs_a_cell_says_how_many_iterations_it_had(self):
+        out = visualize(self.outer(running=True, values=()), {'last_rows': None})
+        self.assertEqual(nested_tables(out), [])
+        self.assertEqual([row[-1] for row in iteration_rows(out)], ['2 iterations', '1 iteration'])
+
+
 class TestUpdate(unittest.TestCase):
     def test_ignores_a_step_the_table_no_longer_offers(self):
         # The editor can still send an old button's event string.
