@@ -251,16 +251,24 @@ nests again. The runner keeps every iteration's inner table, whichever one
 the editor has pinned. Double-clicking its header opens the box on the
 loop's header as written; Enter writes what it holds over it, keeping its
 colon, comment and body, and a `for` whose one name changes takes the reads
-of it in its body along. A header binding a name the loop's scope already has
--- reading another loop's name over -- stays open. Its menu has Remove,
+of it in its body along -- as renaming its name in its own table, opened
+full, does. Either stays open when the block around the loop names it
+anywhere else, which would read the loop's last value. A header binding a
+name the loop's scope already has -- reading another loop's name over --
+stays open. While the inner loop is still going, the row the outer loop is
+in says how many iterations it has run so far (see the runner's
+_running_in_loop_around), so a while that runs long or never ends shows it. Its menu has Remove,
 Insert Left and Right, as a statement's, and Add Column Inside; the (+)
 beside each inner table opens the same box at the end of that table's
 header row. Enter writes the line at the end of the inner loop's body (over
-its pass when that is all there is), an expression alone kept in a name as
+its pass when that is all there is; a loop written on one line opens out
+first), an expression alone kept in a name as
 the outer (+) keeps one. It has no ⣿, and the inner table's cells are only
 read.
 
-**A nested table is compact until double-clicked.** Compact, it offers the
+**A nested table is compact until double-clicked.** Compact, it draws its
+first NESTED_ROWS rows and says how many more there are -- every row, in
+every row of the table around it, would be thousands -- and offers the
 basics: a statement's header is edited on a double-click, in the box over
 it, and taken out by the ✕ that shows on hover (leaving a pass when it was
 all there was); its (+) and its init cells are as above. Double-clicking it
@@ -281,7 +289,11 @@ box on the value, and under it a chip per level -- `once`, `each item`, ...
 setting it there, if one does), and takes out the line it started from
 before when that was at another level. A line written through a nested
 table's (+) that comes back an accumulator with nothing to start from opens
-the box by itself.
+the box by itself. The inner loop's own table -- opened full in its row, or
+drawn alone -- has the same chips under its init box: the levels are read
+off the program, every loop around it up to its function's or the module's
+edge (see _loop_levels). A loop in no other has one level, and its box sets
+the value right above it, as it always has.
 
 **Add For Loop, in the (+) menu, writes a loop into the body.** Its box
 reads `for [x in xs]` at the end of the header row; Enter writes the loop at
@@ -295,6 +307,19 @@ scope already has, stays open.
 -- the cell being `item` -- it is stepped past (`item2`), and so are the
 reads of it under the header, so the inner loop doesn't read the outer's
 name over.
+
+**A loop column collapses as a chain folds.** Its menu's Collapse draws
+each iteration's cell as a line saying what the inner loop did -- how many
+times it ran, or the iteration it broke at, then the last value of each
+name it sets that outlives it: one carried from an iteration to the next,
+one read outside the loop, or one nothing reads yet -- not its scratch, a
+name only read inside it, nor its own variable unless read outside it
+(`2 iterations · total = 3`, `broke at 1 · found = 2`), the first three,
+values cut short. Both are left off when some iterations have no row to
+read them from. In place of its table, and Expand draws the tables again. Double-clicked,
+a collapsed cell still opens the table full. A view, kept by the loop's
+line in the model and saved as `folded` on its column's slot on the
+header, so it works live-only too; a loop starts expanded.
 
 **A chain's ▾ opens its menu.** The ▾ on its `if` -- or on the chain,
 folded -- opens Collapse (or Expand), Add Elif, Add Else and Remove, which
@@ -357,6 +382,7 @@ reaches it rather than being shown as a dataclass's fields.
 import ast
 import builtins
 import collections
+import functools
 import html
 import io
 import json
@@ -764,6 +790,14 @@ class ChainToggle:
 
 
 @dataclass(frozen=True)
+class LoopToggle:
+    """Collapse (or Expand), in a loop column's menu: draws each cell of the
+    loop starting on line `line` as a line saying what it did, in place of
+    its table, or as its table again."""
+    line: int
+
+
+@dataclass(frozen=True)
 class ChainMenuToggle:
     """The ▾ on branch `branch` of the `if` chain starting on line `chain`:
     open its menu, or put it away."""
@@ -904,6 +938,10 @@ class ColumnInputBlur:
 
 # A page of rows at a time, and the last few always, as a table draws them.
 ROWS_PER_PAGE = 50
+
+# The rows a nested table draws compact, in each row of the table it is in:
+# every one, down every row, would be thousands. Opened full, it pages.
+NESTED_ROWS = 10
 TAIL_ROWS = 3
 
 # How tall the pane gets: a table's, on a line that isn't focused and on one
@@ -984,6 +1022,11 @@ def _chain_heads(value: ForLoopTable) -> dict:
     return {c.label: c.path[-1][0] for c in value.columns if c.cond and c.path and c.path[-1][1] == 0}
 
 
+def _loop_heads(value: ForLoopTable) -> dict:
+    """Each loop column's label -- its header -- to the line it starts on."""
+    return {c.label: c.span[0] for c in value.columns if c.loop and c.span}
+
+
 def _readable_slots(slots) -> list:
     """The slots of a saved list that name a column at all: a hand-edited
     comment is a real input, and the table's readers take it on trust."""
@@ -995,7 +1038,8 @@ def _view_from_slots(value: ForLoopTable, slots) -> dict:
     """The model keys a saved slot list opens the table on."""
     labels = {c.label for c in value.columns}
     heads = _chain_heads(value)
-    view = {'hidden_columns': [], 'widths': {}, 'computes': {}, 'subcols': {}, 'chains': {}}
+    loops = _loop_heads(value)
+    view = {'hidden_columns': [], 'widths': {}, 'computes': {}, 'subcols': {}, 'chains': {}, 'loops': {}}
 
     def load(label, config):
         if 'width' in config:
@@ -1015,6 +1059,8 @@ def _view_from_slots(value: ForLoopTable, slots) -> dict:
             view['hidden_columns'].append(label)
         if isinstance(entry.get('folded'), bool) and label in heads:
             view['chains'][str(heads[label])] = not entry['folded']
+        if isinstance(entry.get('folded'), bool) and label in loops:
+            view['loops'][str(loops[label])] = not entry['folded']
         config = _config_from_slot(entry)
         if isinstance(entry.get('cols'), list):
             try:
@@ -1036,6 +1082,8 @@ def _view_slots(value: ForLoopTable, model, stored) -> list:
     hidden = set(model.get('hidden_columns') or [])
     folded = {label: not (model.get('chains') or {})[str(chain)] for label, chain in _chain_heads(value).items()
               if (model.get('chains') or {}).get(str(chain)) is not None}
+    folded.update({label: not (model.get('loops') or {})[str(line)] for label, line in _loop_heads(value).items()
+                   if (model.get('loops') or {}).get(str(line)) is not None})
 
     def config(label, depth=0):
         found = {}
@@ -1260,6 +1308,121 @@ def _chain_open(value: ForLoopTable, model, chain: int) -> bool:
     loop's body, so nesting never costs more than a header row on its own."""
     chosen = (model.get('chains') or {}).get(str(chain))
     return chosen if chosen is not None else _chain_depths(value).get(chain) == 0
+
+
+def _loop_open(model, line: int) -> bool:
+    """Whether the loop column starting on line `line` draws each cell as the
+    inner loop's table: until the user collapses it."""
+    return (model.get('loops') or {}).get(str(line)) is not False
+
+
+# A collapsed loop column's cell names this many of what its loop left
+# behind, each value cut to SUMMARY_VALUE_CHARS.
+SUMMARY_NAMES = 3
+SUMMARY_VALUE_CHARS = 30
+
+
+def _loop_summary(inner: ForLoopTable) -> str:
+    """A collapsed loop column's cell: what the inner loop left behind,
+    whatever its logic. How it ended -- after so many iterations, or broken
+    out of at one -- then the last value of each name it sets that outlives
+    it (see _outlives). Every iteration needs its row for either: past the
+    rows kept, it says only how many there were."""
+    n = len(inner.rows) + inner.hidden_rows
+    head = f'{n} iteration{"" if n == 1 else "s"}'
+    if inner.hidden_rows or not inner.rows:
+        return head
+    reads = _loop_reads(inner.program, inner.line) if inner.program else None
+    if reads is not None and _broke(inner, reads[1]):
+        head = f'broke at {len(inner.rows) - 1}'
+    # Row by row, column by column: whatever set a name last is where it ended.
+    last = {}
+    for row in inner.rows:
+        for col, column in enumerate(inner.columns):
+            if column.subject and col < len(row) and row[col] is not None \
+                    and _outlives(inner, column, None if reads is None else reads[0]):
+                last[column.subject] = row[col]
+    # In the order the names first appear in the loop, as its columns are.
+    order = list(dict.fromkeys(c.subject for c in inner.columns if c.subject in last))
+    shown = [f'{name} = {_shortened(last[name])}' for name in order[:SUMMARY_NAMES]]
+    if len(order) > SUMMARY_NAMES:
+        shown.append(f'+{len(order) - SUMMARY_NAMES} more')
+    return ' · '.join([head] + ([', '.join(shown)] if shown else []))
+
+
+def _shortened(text: str) -> str:
+    return text if len(text) <= SUMMARY_VALUE_CHARS else text[:SUMMARY_VALUE_CHARS - 1] + '…'
+
+
+def _outlives(inner: ForLoopTable, column: ForLoopColumn, reads: Optional[dict]) -> bool:
+    """Whether the name `column` shows is something the loop leaves behind
+    rather than its scratch: one carried from an iteration to the next; one
+    read outside the loop -- after it, or before it in a loop around it,
+    whose next pass reads it -- or one nothing reads yet, a result still
+    being written. The loop's own variable only when read outside it. With
+    no source to read (`reads` None), only one carried across iterations."""
+    if column.cond or column.placeholder or column.loop:
+        return False
+    target = column.span is None
+    if not target and (column.accumulator or column.in_place):
+        return True
+    if reads is None:
+        return False
+    lines = reads.get(column.subject, ())
+    if any(not inner.line <= line <= inner.end_line for line in lines):
+        return True
+    return not target and not lines
+
+
+@functools.lru_cache(maxsize=32)
+def _loop_reads(program: str, line: int) -> Optional[Tuple[dict, Tuple[int, ...]]]:
+    """For the loop on line `line`: each name read in its scope -- its
+    function, or the module, not a scope nested in it -- to the lines it is
+    read on; and the lines of the loop's own breaks, not a loop's inside it.
+    None when the program doesn't parse or has no loop there. Read once per
+    program, since every row's cell asks."""
+    try:
+        tree = ast.parse(program)
+    except SyntaxError:
+        return None
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    loop = next((n for n in ast.walk(tree) if isinstance(n, LOOPS) and n.lineno == line), None)
+    if loop is None:
+        return None
+    scope = parents.get(loop)
+    while scope is not None and not isinstance(scope, SCOPES):
+        scope = parents.get(scope)
+    reads = {}
+
+    def walk(node, stop, found):
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, stop):
+                found(child)
+                walk(child, stop, found)
+
+    def read(node):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            reads.setdefault(node.id, []).append(node.lineno)
+
+    walk(scope or tree, SCOPES, read)
+    breaks = []
+    for stmt in loop.body:
+        if isinstance(stmt, ast.Break):
+            breaks.append(stmt.lineno)
+        elif not isinstance(stmt, LOOPS + SCOPES):
+            walk(stmt, LOOPS + SCOPES, lambda n: breaks.append(n.lineno) if isinstance(n, ast.Break) else None)
+    return {name: tuple(lines) for name, lines in reads.items()}, tuple(breaks)
+
+
+def _broke(inner: ForLoopTable, breaks: Tuple[int, ...]) -> bool:
+    """Whether the loop's last iteration broke out of it: it took every
+    branch one of its breaks is in -- each branch whose lines hold it -- and
+    a break in none breaks the first."""
+    i = len(inner.rows) - 1
+    steps = {step[:2] + step[3:] for column in inner.columns for step in column.path}
+    return any(all(branch_ran(inner, i, chain) == branch
+                   for chain, branch, first, last in steps if first <= at <= last)
+               for at in breaks)
 
 
 def _folds(value: ForLoopTable, model, shown: List[int]) -> Tuple[List[int], dict]:
@@ -1629,8 +1792,6 @@ def _rename_nodes(tree, loop, old, new):
     """
     scope = next((n for n in ast.walk(tree)
                   if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)) and loop in n.body), None)
-    if scope is None:
-        return None
     all_nodes = list(ast.walk(tree))
     used = {n.id for n in all_nodes if isinstance(n, ast.Name)}
     used |= {n.arg for n in all_nodes if isinstance(n, ast.arg)}
@@ -1646,6 +1807,8 @@ def _rename_nodes(tree, loop, old, new):
            or isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
            and n.func.id in ('exec', 'eval', 'locals', 'globals', 'vars') for n in all_nodes):
         return None
+    if scope is None:
+        return _nested_rename_nodes(tree, loop, old)
     index = scope.body.index(loop)
     prior_reads = _BindingReads(old)
     for stmt in scope.body[:index]:
@@ -1691,6 +1854,38 @@ def _replaced_source(program, replacements):
     for start, end, text in sorted(set(edits), reverse=True):
         raw = raw[:start] + text + raw[end:]
     return raw.decode('utf-8')
+
+
+def _nested_rename_nodes(tree, loop, old):
+    """A rename's nodes for a loop not directly in a module's or function's
+    body -- in another loop's, or a branch there: its name and the reads of
+    it in its own body. Outside the loop, in the block around it, the name
+    would read the loop's last value -- after it, or in the next iteration
+    of the loop around it, before it -- so a block naming it anywhere else is
+    refused, as an uncertain lifetime is (see _rename_nodes)."""
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    block = next((field for _, field in ast.iter_fields(parents.get(loop))
+                  if isinstance(field, list) and any(stmt is loop for stmt in field)), None)
+    if block is None or not any(isinstance(n, LOOPS) for n in _ancestors(parents, loop)):
+        return None
+    if any(isinstance(n, ast.Name) and n.id == old for stmt in block if stmt is not loop for n in ast.walk(stmt)):
+        return None
+    if old in _bindings(loop.body + loop.orelse) or any(
+            isinstance(n, ast.Name) and n.id == old for n in ast.walk(loop.iter)):
+        return None
+    targets = [n for n in ast.walk(loop.target) if isinstance(n, ast.Name) and n.id == old]
+    if len(targets) != 1:
+        return None
+    reads = _BindingReads(old)
+    for stmt in loop.body + loop.orelse:
+        reads.visit(stmt)
+    return targets + reads.nodes
+
+
+def _ancestors(parents, node):
+    while node in parents:
+        node = parents[node]
+        yield node
 
 
 def _source_replacements(program, replacements):
@@ -2049,7 +2244,8 @@ BRANCH_BOX_KEYS = ('adding_if', 'adding_elif')
 # Those, the boxes writing a line into a loop nested in the body, a new loop
 # into it, where an accumulator of a nested loop starts, and over a nested
 # table's statement.
-OPEN_ONLY_BOX_KEYS = BRANCH_BOX_KEYS + ('adding_inner', 'adding_loop', 'editing_inner_init', 'editing_nested')
+OPEN_ONLY_BOX_KEYS = BRANCH_BOX_KEYS + ('adding_inner', 'adding_loop', 'editing_inner_init', 'editing_nested',
+                                         'init_level')
 
 # What a box opening puts away: the menus it was opened from, and where an
 # earlier Insert would have put the line.
@@ -2886,7 +3082,11 @@ def _render_column_menu(value: ForLoopTable, model, col: int, get_visualizer=Non
     if column.loop:
         # Its cells are tables, which nothing that reads a column's values
         # reads: what writes beside it or takes it out, and what writes in it.
-        rows = [(_render_option(model, 'Remove', DeleteColumnClick(col=col, label=label)), False),
+        opened = _loop_open(model, column.span[0])
+        rows = [(_render_option(model, 'Collapse' if opened else 'Expand', LoopToggle(line=column.span[0]),
+                                'Draw each iteration as a line saying what this loop did' if opened
+                                else "Draw each iteration's table"), False),
+                (_render_option(model, 'Remove', DeleteColumnClick(col=col, label=label)), False),
                 (_render_option(model, 'Insert Left', InsertColumnClick(col=col, label=label, after=False)), False),
                 (_render_option(model, 'Insert Right', InsertColumnClick(col=col, label=label, after=True)), False),
                 (_render_option(model, 'Add Column Inside', AddInnerColumnClick(line=column.span[0]),
@@ -3570,6 +3770,9 @@ def _render_header(value: ForLoopTable, model, col: int, live_only: bool, span_a
                else "Double-click to edit the loop's header" if column.loop else 'Double-click to edit')
         if column.placeholder:
             classes += ' for-loop-placeholder'
+        if column.loop and not _loop_open(model, column.span[0]):
+            # Tinted as a folded chain's, saying its cells are folded too.
+            classes += ' for-loop-fold-header'
         inner = (f'<span class="col-name for-loop-col-label" snc-unfocused-clickable '
                  f'snc-mouse-down="{html.escape(edit)}" data-tooltip="{tip}"'
                  f'{py_exp_attrs(column.subject) or ' draggable="false"'}>'
@@ -3742,6 +3945,12 @@ def _render_leaf(value: ForLoopTable, model, i: int, col: int, sub: Optional[str
         # Compact until a double-click opens it as a full table: then it is
         # the cell's own visualizer, focused, as any cell's is (below).
         inner = _cell_value(value, i, col, None)
+        if isinstance(inner, ForLoopTable) and not _loop_open(model, column.span[0]):
+            opens = ('' if is_live_only() else
+                     f' snc-unfocused-clickable snc-mouse-down="{html.escape(repr(NestedTableOpen(row=str(i), label=label)))}" '
+                     f'data-tooltip="Double-click to open as a full table"')
+            return (f'<td class="list-table-cell for-loop-fold-cell{classes}"{_col_attrs(model, leaf)}>'
+                    f'<span class="for-loop-loop-summary"{opens}>{html.escape(_loop_summary(inner))}</span></td>')
         if isinstance(inner, ForLoopTable):
             return (f'<td class="list-table-cell for-loop-nested-cell{classes}"{_col_attrs(model, leaf, clip=False)}>'
                     f'{_render_nested(inner, model, str(i), value, NestedTableOpen(row=str(i), label=label))}</td>')
@@ -3805,7 +4014,7 @@ def _render_nested(value: ForLoopTable, model, path: str, top: ForLoopTable,
     for col in range(len(value.columns)):
         strs.append(_render_nested_init(value, model, path, col, top))
     strs.append('</tr>')
-    for i, row in enumerate(value.rows):
+    for i, row in enumerate(value.rows[:NESTED_ROWS]):
         strs.append(f'<tr><td class="row-index">{i}</td>')
         for col, column in enumerate(value.columns):
             text = row[col] if col < len(row) else None
@@ -3821,9 +4030,10 @@ def _render_nested(value: ForLoopTable, model, path: str, top: ForLoopTable,
                 strs.append(_render_cell({}, column.label, text))
         strs.append('</tr>')
     strs.append('</tbody></table>')
-    if value.hidden_rows:
-        noun = 'iteration' if value.hidden_rows == 1 else 'iterations'
-        strs.append(f'<div class="for-loop-note">{value.hidden_rows} more {noun}</div>')
+    more = max(len(value.rows) - NESTED_ROWS, 0) + value.hidden_rows
+    if more:
+        noun = 'iteration' if more == 1 else 'iterations'
+        strs.append(f'<div class="for-loop-note">{more} more {noun}</div>')
     strs.append('</div>')
     if not adding and not is_live_only():
         press = html.escape(repr(AddInnerColumnClick(line=value.line, row=path)))
@@ -3866,15 +4076,10 @@ def _render_nested_init(value: ForLoopTable, model, path: str, col: int, top: Fo
     live_only = is_live_only()
     box = model.get('editing_inner_init') or {}
     if not live_only and (box.get('line'), box.get('row'), box.get('label')) == (value.line, path, column.label):
-        chips = ''.join(
-            f'<span class="for-loop-init-level{" selected" if loop.lineno == box.get("level") else ""}" '
-            f'snc-unfocused-clickable draggable="false" '
-            f'snc-mouse-down="{html.escape(repr(InitLevelSelect(level=loop.lineno)))}" '
-            f'data-tooltip="{html.escape(f"Set before {header}")}">{html.escape(meaning)}</span>'
-            for loop, meaning, header, _ in _init_levels(top, value.line, column.subject))
         return _render_box(model, tag='td', select_all=True, placeholder='Starting value',
                            tooltip=f'Sets {column.subject} before the loop picked below',
-                           after=f'<div class="for-loop-init-levels">{chips}</div>')
+                           after=_render_level_chips(_init_levels(top, value.line, column.subject),
+                                                     box.get('level')))
     if init is None:
         text = '' if live_only else '<span class="for-loop-init-unset">set…</span>'
     else:
@@ -3914,6 +4119,11 @@ def _render_init_cell(value: ForLoopTable, model, col: int, live_only: bool, spa
     if not column.accumulator or not column.subject:
         return f'<td class="list-table-cell{classes}"{attrs}></td>'
     if not live_only and model.get('editing_init') == col:
+        levels = _own_levels(value, col)
+        if levels:
+            return _render_box(model, tag='td', select_all=True, placeholder='Starting value',
+                               tooltip=f'Sets {column.subject} before the loop picked below',
+                               after=_render_level_chips(levels, model.get('init_level')))
         return _render_box(model, tag='td', select_all=True, placeholder='Starting value',
                            tooltip=f'Sets {column.subject} before the loop')
     init = _init_of(value, col)
@@ -3960,7 +4170,7 @@ def _open_pending_init(value: ForLoopTable, model) -> None:
     if col is not None:
         model.pop('pending_init')
         if value.columns[col].accumulator and _init_of(value, col) is None and not _box_open(model):
-            model.update(_opened(model, 'editing_init', col, ''))
+            model.update(_open_init(model, value, col))
     elif not value.running and labels != pending['labels']:
         model.pop('pending_init')
 
@@ -4829,6 +5039,9 @@ def _update(event, var_and_exp, model, value: ForLoopTable, get_visualizer=None,
             opened = _inner_init_box(value, line, row, label, name)
             if opened is not None:
                 return (_opened(model, 'editing_inner_init', *opened), [])
+        case InitLevelSelect(level=level) if model.get('init_level') is not None:
+            if level in [loop.lineno for loop, *_ in _own_levels(value, model.get('editing_init'))]:
+                return ({**model, 'init_level': level}, [])
         case InitLevelSelect(level=level) if model.get('editing_inner_init') is not None:
             box = model['editing_inner_init']
             if level in [loop.lineno for loop, *_ in _init_levels(value, box['line'], box['name'])]:
@@ -4838,7 +5051,7 @@ def _update(event, var_and_exp, model, value: ForLoopTable, get_visualizer=None,
             return (_opened(model, 'adding_inner', {'line': line, 'row': row}, ''), [])
         case InitCellClick(col=col, label=label):
             if double_click and _accumulator(value, col, label) is not None and not is_live_only():
-                return (_opened(model, 'editing_init', col, _init_of(value, col) or ''), [])
+                return (_open_init(model, value, col), [])
         case CollectClick(col=col, label=label):
             column = _collectable(value, col, label)
             if column is not None and not is_live_only():
@@ -4921,6 +5134,10 @@ def _update(event, var_and_exp, model, value: ForLoopTable, get_visualizer=None,
             others = {k: v for k, v in model.items() if k != 'chain_menu'}
             return ({**others, 'chains': {**(model.get('chains') or {}),
                                           str(chain): not _chain_open(value, model, chain)}}, [])
+        case LoopToggle(line=line) if line in _loop_heads(value).values():
+            # A view, so live-only collapses too.
+            return ({**_menus_closed(model), 'loops': {**(model.get('loops') or {}),
+                                                       str(line): not _loop_open(model, line)}}, [])
         case ChainMenuToggle(chain=chain, branch=branch) if branch in _chain_branches(value, chain):
             opening = model.get('chain_menu') != [chain, branch]
             return ({**_menus_closed(model), 'add_menu_open': False,
@@ -5279,10 +5496,13 @@ def _write_inner_header(model, value: ForLoopTable) -> Tuple[Any, List[Any]]:
         [name], [new] = before, after
         if any(isinstance(n, ast.Name) and n.id == new for stmt in loop.body for n in ast.walk(stmt)):
             return (model, [])
-        reads = _BindingReads(name)
-        for stmt in loop.body:
-            reads.visit(stmt)
-        replacements += [(node, new) for node in reads.nodes]
+        tree = ast.parse(value.program)
+        renamed = _nested_rename_nodes(tree, next(n for n in ast.walk(tree) if isinstance(n, LOOPS)
+                                                  and n.lineno == loop.lineno), name)
+        if renamed is None:
+            return (model, [])
+        # Its name itself is in the header, written over whole.
+        replacements += [(node, new) for node in renamed[1:]]
     try:
         command = _source_replacements(value.program, replacements)
     except (SyntaxError, ValueError):
@@ -5301,21 +5521,24 @@ def _write_inner(model, value: ForLoopTable, eval_in_scope=None) -> Tuple[Any, L
     header = _inner_header(value, model['adding_inner']['line'])
     if not statement or is_live_only() or header is None:
         return (_closed(model), [])
-    loop = header[0]
+    loop, _, span = header
     first, last = loop.body[0], loop.body[-1]
-    if first.lineno == loop.lineno:
-        # Its body shares the header's line: no line under it to write after.
-        return (_closed(model), [])
     lines = value.program.split('\n')
-    text = lines[first.lineno - 1]
-    indent = text[:len(text) - len(text.lstrip())]
-    statement = f'{indent}{_named(value, statement, eval_in_scope)}'
+    named = _named(value, statement, eval_in_scope)
     # If it comes back an accumulator with nothing to start from, where it
     # starts is the next thing to type, as for a line the (+) writes.
     inner = next((table for _, table in _nested_tables(value) if table.line == loop.lineno), None)
-    pending = {'line': loop.lineno, 'row': model['adding_inner']['row'], 'label': ' '.join(statement.split()),
+    pending = {'line': loop.lineno, 'row': model['adding_inner']['row'], 'label': ' '.join(named.split()),
                'labels': [column.label for column in inner.columns] if inner is not None else []}
     closed = {**_closed(model), 'pending_inner_init': pending}
+    if first.lineno == span.end_lineno:
+        # Its body shares the header's line, so it opens out first: the
+        # header alone, then what was after its colon (unless only a pass)
+        # and the new line under it, a level in.
+        return (closed, [_opened_out_loop(value, loop, span, lines, named)])
+    text = lines[first.lineno - 1]
+    indent = text[:len(text) - len(text.lstrip())]
+    statement = f'{indent}{named}'
     if len(loop.body) == 1 and isinstance(first, ast.Pass) and text.strip() == 'pass':
         return (closed, [ReplaceLines(first.lineno, first.lineno, statement)])
     return (closed, [InsertLines(((last.end_lineno or last.lineno, statement),))])
@@ -5328,6 +5551,20 @@ def _focused_nested(value: ForLoopTable, model) -> bool:
         return False
     label = key.split(CELL_KEY_SEP, 1)[1]
     return any(column.loop and column.label == label for column in value.columns)
+
+
+def _opened_out_loop(value: ForLoopTable, loop, span, lines: List[str], statement: str) -> ReplaceLines:
+    """The loop on one line -- `for v in l: w = v` -- opened out into a block,
+    `statement` written at the end of it."""
+    line = lines[span.end_lineno - 1]
+    colon = len(line.encode('utf-8')[:span.end_col_offset].decode('utf-8', 'replace'))
+    header = lines[loop.lineno - 1:span.end_lineno - 1] + [line[:colon + 1].rstrip()]
+    after = line[colon + 1:].strip()
+    lead = lines[loop.lineno - 1]
+    level = lead[:len(lead) - len(lead.lstrip())] + (value.body_indent[len(value.indent):] or '    ')
+    body = [] if after == 'pass' else [level + after]
+    return ReplaceLines(loop.lineno, loop.end_lineno or span.end_lineno,
+                        '\n'.join(header + body + [level + statement]))
 
 
 def _nested_tables(value: ForLoopTable, path: str = ''):
@@ -5359,25 +5596,35 @@ def _initializer(parents, loop, name: str):
 
 def _init_levels(value: ForLoopTable, line: int, name: str) -> list:
     """Where an accumulator of the loop on line `line`, nested in this one,
-    can start: right above each loop from this one down to it, outermost
-    first. Each is (that loop, what starting there means -- `once`, or
-    `each item` of the loop around it -- that loop's header, the `name =
-    ...` already right above it or None)."""
+    can start (see _loop_levels)."""
     if not value.program or not value.line < line <= value.end_line:
         return []
+    return _loop_levels(value.program, line, name)
+
+
+# What a starting value can't be set outside of: a function's locals are its
+# own, and a class body is a scope of its own too.
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Module)
+
+
+def _loop_levels(program: str, line: int, name: str) -> list:
+    """Where an accumulator of the loop on line `line` can start: right above
+    each loop from the outermost one it is in -- in its function, or the
+    module -- down to itself, outermost first. Each is (that loop, what
+    starting there means -- `once`, or `each item` of the loop around it --
+    that loop's header, the `name = ...` already right above it or None). A
+    loop in no other has the one level."""
     try:
-        tree = ast.parse(value.program)
+        tree = ast.parse(program)
     except SyntaxError:
         return []
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     node = next((n for n in ast.walk(tree) if isinstance(n, LOOPS) and n.lineno == line), None)
     chain = []
-    while node is not None and getattr(node, 'lineno', 0) >= value.line:
+    while node is not None and not isinstance(node, SCOPES):
         if isinstance(node, LOOPS):
             chain.insert(0, node)
         node = parents.get(node)
-    if not chain or chain[0].lineno != value.line:
-        return []
     levels = []
     for k, loop in enumerate(chain):
         around = chain[k - 1] if k else None
@@ -5386,9 +5633,71 @@ def _init_levels(value: ForLoopTable, line: int, name: str) -> list:
         elif isinstance(around, ast.While):
             meaning = 'each pass'
         else:
-            meaning = f"each {' '.join(ast.get_source_segment(value.program, around.target).split())}"
-        levels.append((loop, meaning, _header_text(value.program, loop), _initializer(parents, loop, name)))
+            meaning = f"each {' '.join(ast.get_source_segment(program, around.target).split())}"
+        levels.append((loop, meaning, _header_text(program, loop), _initializer(parents, loop, name)))
     return levels
+
+
+def _level_writes(program: str, levels: list, level: int, name: str, typed: str) -> Optional[List[Any]]:
+    """What sets `name` to `typed` right above the loop on line `level`, one
+    of `levels` -- over the line already setting it there, if one does --
+    and takes out the line it started from before, when that was at another
+    level. [] when that is already so; None when no level is on that line."""
+    target = next((each for each in levels if each[0].lineno == level), None)
+    if target is None:
+        return None
+    current = next((each for each in reversed(levels) if each[3] is not None), None)
+    loop, _, _, there = target
+    header = program.split('\n')[loop.lineno - 1]
+    text = f'{header[:len(header) - len(header.lstrip())]}{name} = {typed}'
+    if current is target and ast.get_source_segment(program, there.value) == typed:
+        return []
+    # Each command applies to the file the one before left: the lower one in
+    # the file goes last, so the line numbers above it still hold.
+    commands = [(there.lineno, ReplaceLines(there.lineno, there.end_lineno, text)) if there is not None
+                else (loop.lineno - 0.5, InsertLines(((loop.lineno - 1, text),)))]
+    if current is not None and current is not target:
+        commands.append((current[3].lineno, ReplaceLines(current[3].lineno, current[3].end_lineno, None)))
+    return [command for _, command in sorted(commands, key=lambda c: -c[0])]
+
+
+def _current_level(levels: list) -> int:
+    """The level a value starts at now -- the innermost one setting it, which
+    is the one the loop starts from -- or once, when nothing sets it."""
+    current = next((each for each in reversed(levels) if each[3] is not None), levels[0])
+    return current[0].lineno
+
+
+def _render_level_chips(levels: list, selected: Optional[int]) -> str:
+    """The levels under a starting value's box, the one picked lit."""
+    chips = ''.join(
+        f'<span class="for-loop-init-level{" selected" if loop.lineno == selected else ""}" '
+        f'snc-unfocused-clickable draggable="false" '
+        f'snc-mouse-down="{html.escape(repr(InitLevelSelect(level=loop.lineno)))}" '
+        f'data-tooltip="{html.escape(f"Set before {header}")}">{html.escape(meaning)}</span>'
+        for loop, meaning, header, _ in levels)
+    return f'<div class="for-loop-init-levels">{chips}</div>'
+
+
+def _own_levels(value: ForLoopTable, col: int) -> list:
+    """The levels column `col`'s accumulator can start at, when this loop is
+    in another -- opened full in its row, or drawn alone -- and so has more
+    than one; [] otherwise, and the box sets it right above this loop."""
+    column = value.columns[col] if isinstance(col, int) and 0 <= col < len(value.columns) else None
+    if column is None or not column.subject or not value.program:
+        return []
+    levels = _loop_levels(value.program, value.line, column.subject)
+    return levels if len(levels) > 1 else []
+
+
+def _open_init(model, value: ForLoopTable, col: int):
+    """The model with column `col`'s starting value box open, on the value
+    it starts from, at the level it is set at now when there are levels."""
+    opened = _opened(model, 'editing_init', col, _init_of(value, col) or '')
+    levels = _own_levels(value, col)
+    if levels:
+        opened['init_level'] = _current_level(levels)
+    return opened
 
 
 LOOPS = (ast.For, ast.AsyncFor, ast.While)
@@ -5411,8 +5720,7 @@ def _inner_init_box(value: ForLoopTable, line: int, row: str, label: str, name: 
         return None
     current = next((level for level in reversed(levels) if level[3] is not None), None)
     text = ast.get_source_segment(value.program, current[3].value) if current is not None else ''
-    at = current[0].lineno if current is not None else levels[0][0].lineno
-    return ({'line': line, 'row': row, 'label': label, 'name': name, 'level': at}, text or '')
+    return ({'line': line, 'row': row, 'label': label, 'name': name, 'level': _current_level(levels)}, text or '')
 
 
 def _write_inner_init(model, value: ForLoopTable) -> Tuple[Any, List[Any]]:
@@ -5425,23 +5733,10 @@ def _write_inner_init(model, value: ForLoopTable) -> Tuple[Any, List[Any]]:
     typed = model.get('column_input', '').strip()
     if typed and not _is_value(typed):
         return (model, [])
+    if not typed or is_live_only():
+        return (_closed(model), [])
     levels = _init_levels(value, box['line'], box['name'])
-    target = next((level for level in levels if level[0].lineno == box['level']), None)
-    if not typed or is_live_only() or target is None:
-        return (_closed(model), [])
-    current = next((level for level in reversed(levels) if level[3] is not None), None)
-    loop, _, _, there = target
-    header = value.program.split('\n')[loop.lineno - 1]
-    text = f'{header[:len(header) - len(header.lstrip())]}{box["name"]} = {typed}'
-    if current is target and ast.get_source_segment(value.program, there.value) == typed:
-        return (_closed(model), [])
-    # Each command applies to the file the one before left: the lower one in
-    # the file goes last, so the line numbers above it still hold.
-    commands = [(there.lineno, ReplaceLines(there.lineno, there.end_lineno, text)) if there is not None
-                else (loop.lineno - 0.5, InsertLines(((loop.lineno - 1, text),)))]
-    if current is not None and current is not target:
-        commands.append((current[3].lineno, ReplaceLines(current[3].lineno, current[3].end_lineno, None)))
-    return (_closed(model), [command for _, command in sorted(commands, key=lambda c: -c[0])])
+    return (_closed(model), _level_writes(value.program, levels, box['level'], box['name'], typed) or [])
 
 
 def _open_pending_inner_init(value: ForLoopTable, model) -> None:
@@ -5521,6 +5816,9 @@ def _write_init(model, value: ForLoopTable) -> Tuple[Any, List[Any]]:
     if (not typed or is_live_only() or column is None or _accumulator(value, col, column.label) is None
             or typed == _init_of(value, col)):
         return (_closed(model), [])
+    levels = _own_levels(value, col)
+    if levels and model.get('init_level') is not None:
+        return (_closed(model), _level_writes(value.program, levels, model['init_level'], column.subject, typed) or [])
     text = f'{value.indent}{column.subject} = {typed}'
     if column.init_span is not None:
         return (_closed(model), [ReplaceLines(column.init_span[0], column.init_span[1], text)])

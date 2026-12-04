@@ -2942,6 +2942,12 @@
 	color: var(--snc-text-muted);
 }
 
+/* A collapsed loop column's cell: what the inner loop did that iteration. */
+.for-loop-visualizer .for-loop-loop-summary {
+	font-family: var(--snc-code-font-family);
+	white-space: nowrap;
+}
+
 /* "12 more iterations" under a for loop's table: what didn't get a row. */
 .for-loop-visualizer > .for-loop-note {
 	color: var(--snc-text-muted);

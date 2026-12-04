@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -3551,6 +3552,19 @@ class TestStreamCap(unittest.TestCase):
         self.assertEqual([path for line, _, path, _ in TestLoopIterations._items(msgs.all()) if line == 3],
                          [[[1, 0], [2, 0]], [[1, 1], [2, 0]]])
 
+    def test_nested_unpinned_loops_stream_their_first_iterations_between_them(self):
+        """Each would stream its first iterations in every iteration of the
+        loop around it, so a loop in a loop streamed the square of them -- a
+        million for two of a thousand -- the first time it runs, before the
+        editor knows to pin either. Their iteration numbers multiply against
+        the one cap: the loop around them early, the inner one later."""
+        python_runner.MAX_STREAMED_ITERATIONS = 4
+        msgs, tables = self._run("for i in range(3):\n    for j in range(3):\n        x = j\n")
+        self.assertEqual([[k for _, k in path] for line, _, path, _ in TestLoopIterations._items(msgs.all())
+                          if line == 3], [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [2, 0]])
+        # Every iteration is still in the tables.
+        self.assertEqual([len(cell.rows) for _, cell in tables[-1].values], [3, 3, 3])
+
     def test_a_functions_calls_are_not_cut_off(self):
         """A function is a loop over its calls, but the editor shows whichever
         call came last: cutting them off would leave an earlier one showing."""
@@ -3626,6 +3640,17 @@ class TestLiveLoopTables(unittest.TestCase):
         self.assertEqual({t['execution_step'] for t in items[:-1]}, {items[0]['execution_step']})
         after = lambda m: [it['execution_step'] for it in TestPoolWorkerCheckpoint3._items(m.all()) if it['line'] == 3]
         self.assertEqual(after(msgs), after(quiet))
+
+    def test_a_loop_still_going_in_a_loops_body_says_how_far_it_has_got(self):
+        """Its cell is its finished table, which a while that runs long -- or
+        never ends -- doesn't have yet: the row the outer loop is in says how
+        many iterations it has run so far instead of nothing."""
+        self._ticking(0.1)
+        _, tables = self._run("for j in range(2):\n    i = 0\n    while i < 30:\n        i += 1\n")
+        outer = [t for t in tables if t.line == 1]
+        so_far = [t.rows[-1][-1] for t in outer if t.running and t.rows]
+        self.assertTrue(any(re.fullmatch(r'\d+ iterations? so far', text or '') for text in so_far), so_far)
+        self.assertEqual([row[-1] for row in outer[-1].rows], ['30 iterations', '30 iterations'])
 
     def test_a_loop_inside_a_pinned_iteration_goes_out_under_it(self):
         self._ticking(0.1)

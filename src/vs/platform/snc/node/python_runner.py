@@ -935,18 +935,25 @@ def _path_selected(path: List[List[int]], stream_cap: bool = True) -> bool:
     iteration it streams replaces the one before on screen, until the loop
     ends and reports how many it ran. So past its first
     MAX_STREAMED_ITERATIONS there is nothing to gain from more, and a long
-    loop -- or one that never ends -- would bury the editor in them. A
+    loop -- or one that never ends -- would bury the editor in them. Loops
+    with no pin nested in each other share the cap: each would otherwise
+    stream its first iterations in every iteration of the one around it --
+    a million values for two loops of a thousand -- so it is their iteration
+    numbers multiplied (each counting from 1) that must stay within it. A
     function's calls aren't cut off: there it is the last call that stays."""
     innermost: Dict[int, int] = {}
     for id_line, k in path:
         innermost[id_line] = k
+    streamed = 1
     for id_line, k in innermost.items():
         pinned = _loop_selections.get(id_line)
         if pinned is not None:
             if pinned != k:
                 return False
-        elif stream_cap and k >= MAX_STREAMED_ITERATIONS and id_line not in _call_lines:
-            return False
+        elif stream_cap and id_line not in _call_lines:
+            streamed *= k + 1
+            if streamed > MAX_STREAMED_ITERATIONS:
+                return False
     return True
 
 
@@ -1164,9 +1171,31 @@ def _log_for_table(frame: List[int], table: Dict[str, Any], running: bool = Fals
         # for that table (see _running_loop_table).
         value = dataclasses.replace(value, values=())
         log_value(table["end_line"], value, table["site"], path=table["path"], live_step=table["step"])
+        _running_in_loop_around(frame, value)
     else:
         log_value(table["end_line"], value, table["site"])
     return value
+
+
+def _running_in_loop_around(frame: List[int], value: ForLoopTable) -> None:
+    """A loop still going whose cell is in the table of the loop around it
+    (see LOOP_SITE): what the row that loop is in says meanwhile -- how many
+    iterations it has run so far -- for its next live table to send. Its cell
+    is its finished table once it ends (see ctx_exit), so a while that runs
+    long, or never ends, shows it is going rather than nothing."""
+    at = next((n for n, f in enumerate(_ctx_stack) if f is frame), 0)
+    if at == 0:
+        return
+    around = _ctx_stack[at - 1]
+    table = _for_tables.get(id(around))
+    if table is None or table["frame"] is not around:
+        return
+    col = table["columns"].get((frame[0], LOOP_SITE))
+    row = around[1] - table["first"]
+    if col is None or not 0 <= row < MAX_FOR_TABLE_ROWS:
+        return
+    table["rows"].setdefault(row, [None] * len(table["columns"]))[col] = f'{_iterations(value)} so far'
+    table["cells"] += 1
 
 
 def _flush_live_tables() -> None:

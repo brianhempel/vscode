@@ -377,6 +377,16 @@ class TestNestedLoop(unittest.TestCase):
                                              repr(ColumnMenuToggle(label='for x in l'))])
         self.assertEqual(reorder_handles(out), [])
 
+    def test_a_long_inner_loop_shows_its_first_rows_and_says_how_many_more(self):
+        rows = tuple((str(n), str(n)) for n in range(15))
+        long = self.inner(rows, tuple((n, n) for n in range(15)), 0)
+        for hidden, note in ((0, '5 more iterations'), (3, '8 more iterations')):
+            with self.subTest(hidden=hidden):
+                inner = replace(long, hidden_rows=hidden)
+                out = visualize(self.outer(rows=(('[...]', '15 iterations'),), values=(([0], inner),)), {})
+                [drawn] = nested_tables_and_bars(out)
+                self.assertEqual((len(nested_rows(nested_tables(drawn)[0])) - 2, note in text_of(drawn)), (10, True))
+
     def test_a_loop_inside_the_inner_one_nests_again(self):
         innermost = table(line=4, end_line=5, columns=(bound('y'),), rows=(('7',),), values=((7,),),
                           targets=('y',), body_lines=(5, 5), init=(None,))
@@ -477,10 +487,18 @@ class TestNestedLoopIsWrittenFromTheTable(unittest.TestCase):
                 model, commands = self.edit_header(text)
                 self.assertEqual((commands, model['editing_column']), ([], 1))
 
+    def test_renaming_a_name_read_after_the_loop_leaves_the_box_open(self):
+        program = ('total = 0\nfor item in x:\n    for item2 in item:  # inner\n        total += item2\n'
+                   '    last = item2\n')
+        model, commands = self.edit_header('for row in item', program)
+        self.assertEqual((commands, model['editing_column']), ([], 1))
+
     def test_its_menu_removes_it_writes_beside_it_and_writes_inside_it(self):
         out = visualize(nested_loop(), {'col_menu': self.LABEL})
+        from for_loop_visualizer import LoopToggle
         self.assertEqual(events_in(col_menu_of(out)),
-                         [repr(DeleteColumnClick(col=1, label=self.LABEL)),
+                         [repr(LoopToggle(line=3)),
+                          repr(DeleteColumnClick(col=1, label=self.LABEL)),
                           repr(InsertColumnClick(col=1, label=self.LABEL, after=False)),
                           repr(InsertColumnClick(col=1, label=self.LABEL, after=True)),
                           repr(AddInnerColumnClick(line=3, row=None))])
@@ -510,6 +528,15 @@ class TestNestedLoopIsWrittenFromTheTable(unittest.TestCase):
         program = 'total = 0\nfor item in x:\n    for item2 in item:  # inner\n        total += item2\nend = 1\n'
         _, commands = self.write_inside('seen = item2', program)
         self.assertEqual(commands, [InsertLines(((4, '        seen = item2'),))])
+
+    def test_a_loop_written_on_one_line_opens_out_to_take_the_line(self):
+        for body, written in (('total += item2', '        total += item2\n        seen = item2'),
+                              ('pass', '        seen = item2')):
+            with self.subTest(body=body):
+                program = f'total = 0\nfor item in x:\n    for item2 in item: {body}\n'
+                _, commands = self.write_inside('seen = item2', program)
+                self.assertEqual(applied(program, commands),
+                                 f'total = 0\nfor item in x:\n    for item2 in item:\n{written}\n')
 
     def test_an_expression_alone_is_kept_in_a_name_and_a_broken_line_leaves_the_box_open(self):
         self.assertEqual(self.write_inside('item2 * 2')[1], [ReplaceLines(4, 4, '        result = item2 * 2')])
@@ -775,6 +802,61 @@ class TestNestedTableAsAFullTable(unittest.TestCase):
         self.assertEqual(update(click(NestedDeleteColumnClick(**self.COUNT)), None, {}, t)[1], [])
 
 
+class TestAnInnerLoopsOwnTableSetsWhereItStarts(unittest.TestCase):
+    """An inner loop's own table -- opened full in the outer one's row, or
+    drawn alone -- sets where its accumulator starts as its compact table
+    does: the levels are read off the program, so the box under its init
+    cell has them too. A loop with no loop around it has one level and none
+    to pick."""
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+
+    def inner(self, program, init=None):
+        return nested_counting(program, init=init).values[0][1]
+
+    def opened(self, t, col=1, label='count2 += 1'):
+        return update(click(InitCellClick(col=col, label=label), detail=2), None, {}, t)[0]
+
+    def test_its_init_box_offers_the_levels_once_first(self):
+        t = self.inner(COUNTING)
+        model = self.opened(t)
+        self.assertEqual((model['editing_init'], model['init_level']), (1, 2))
+        self.assertEqual([(label, selected) for label, selected, _ in init_levels(visualize(t, model))],
+                         [('once', True), ('each item', False)])
+
+    def test_enter_writes_at_the_level_picked(self):
+        t = self.inner(COUNTING)
+        model = {**self.opened(t), 'column_input': '0'}
+        self.assertEqual(update(key('Enter'), None, model, t)[1], [InsertLines(((1, 'count2 = 0'),))])
+        model, _ = update(click(InitLevelSelect(level=3)), None, self.opened(t), t)
+        self.assertEqual(update(key('Enter'), None, {**model, 'column_input': '0'}, t)[1],
+                         [InsertLines(((2, '    count2 = 0'),))])
+
+    def test_a_value_set_already_opens_at_its_level_and_moves_from_there(self):
+        t = self.inner(COUNTED_EACH, init='5')
+        model = self.opened(t)
+        self.assertEqual(model['init_level'], 4)
+        self.assertEqual(update(key('Enter'), None, {**model, 'column_input': '0'}, t)[1],
+                         [ReplaceLines(3, 3, '    count2 = 0')])
+        model, _ = update(click(InitLevelSelect(level=2)), None, model, t)
+        self.assertEqual(update(key('Enter'), None, {**model, 'column_input': '0'}, t)[1],
+                         [ReplaceLines(3, 3, None), InsertLines(((1, 'count2 = 0'),))])
+
+    def test_opened_full_in_the_outer_table_it_has_them_too(self):
+        t = nested_counting(COUNTING)
+        key_ = '0\x00for item2 in item'
+        model, _ = update(click(NestedTableOpen(row='0', label='for item2 in item'), detail=2), None, {}, t)
+        visualize(t, model, loops_drawn)
+        model, _ = update(child(key_, repr(InitCellClick(col=1, label='count2 += 1'))) | {
+            'eventJSON': {'type': 'mousedown', 'detail': 2}}, None, model, t, loops_drawn)
+        self.assertEqual([label for label, _, _ in init_levels(visualize(t, model, loops_drawn))], ['once', 'each item'])
+
+    def test_a_loop_alone_has_no_levels_to_pick(self):
+        model = update(click(InitCellClick(col=1, label='count += 1'), detail=2), None, {}, table())[0]
+        self.assertEqual((model.get('init_level'), init_levels(visualize(table(), model))), (None, []))
+
+
 def nested_tables_and_bars(html_text):
     """Each outermost nested loop table in `html_text` with its (+) bar."""
     found, depth, start = [], 0, None
@@ -788,6 +870,198 @@ def nested_tables_and_bars(html_text):
             if depth == 0:
                 found.append(html_text[start:m.end()])
     return found
+
+
+class TestCollapsingANestedLoop(unittest.TestCase):
+    """A loop column's menu Collapses it, as an `if` chain's does: each
+    iteration's cell is then a line saying what the inner loop did -- how
+    many times it ran, and where each accumulator in it ended -- in place of
+    its table. Still double-clicked open as a full table. A view, so it is
+    saved on the loop column's slot and works live-only.
+
+        1  total = 0
+        2  for l in [[1, 2], [3]]:
+        3      for x in l:
+        4          total += x
+    """
+    LABEL = 'for x in l'
+
+    def setUp(self):
+        visualizer_utils.set_live_only(False)
+        saving_from(None)
+
+    def tearDown(self):
+        visualizer_utils.set_live_only(False)
+        saving_from(None)
+
+    @staticmethod
+    def outer(**overrides):
+        return TestNestedLoop.outer(TestNestedLoop, **overrides)
+
+    def test_its_menu_collapses_it_and_then_expands_it(self):
+        from for_loop_visualizer import LoopToggle
+        t = self.outer()
+        self.assertEqual(menu_options(visualize(t, {'col_menu': self.LABEL}))[0], ('Collapse', True))
+        model, commands = update(click(LoopToggle(line=3)), None, {'col_menu': self.LABEL}, t)
+        self.assertEqual((model.get('loops'), model.get('col_menu'), commands), ({'3': False}, None, []))
+        self.assertEqual(menu_options(visualize(t, {**model, 'col_menu': self.LABEL}))[0], ('Expand', True))
+        self.assertEqual(update(click(LoopToggle(line=3)), None, model, t)[0]['loops'], {'3': True})
+
+    def test_collapsed_each_cell_says_how_many_times_it_ran_and_where_its_accumulators_ended(self):
+        out = visualize(self.outer(), {'loops': {'3': False}})
+        self.assertEqual((nested_tables(out), [row[-1] for row in iteration_rows(out)]),
+                         ([], ['2 iterations · total = 3', '1 iteration · total = 6']))
+
+    def test_collapsed_with_iterations_it_kept_no_row_of_it_says_only_how_many(self):
+        firsts = replace(TestNestedLoop.inner((('1', '1'), ('2', '3')), ((1, 1), (2, 3)), 0), hidden_rows=3)
+        out = visualize(self.outer(rows=(('[...]', '5 iterations'),), values=(([0], firsts),)),
+                        {'loops': {'3': False}})
+        self.assertEqual([row[-1] for row in iteration_rows(out)], ['5 iterations'])
+
+    def test_an_accumulator_its_last_iteration_skipped_ended_where_one_before_left_it(self):
+        firsts = TestNestedLoop.inner((('1', '1'), ('2', None)), ((1, 1), (2, NO_VALUE)), 0)
+        out = visualize(self.outer(rows=(('[1, 2]', '2 iterations'),), values=(([1, 2], firsts),)),
+                        {'loops': {'3': False}})
+        self.assertEqual([row[-1] for row in iteration_rows(out)], ['2 iterations · total = 1'])
+
+    def test_a_collapsed_cell_still_opens_as_a_full_table(self):
+        out = visualize(self.outer(), {'loops': {'3': False}})
+        cell = re.findall(r'<td[^>]*for-loop-fold-cell[^>]*>.*?</td>', out)[0]
+        self.assertEqual(events_in(cell), [repr(NestedTableOpen(row='0', label=self.LABEL))])
+
+    def test_a_line_that_isnt_a_loop_column_toggles_nothing(self):
+        from for_loop_visualizer import LoopToggle
+        self.assertEqual(update(click(LoopToggle(line=2)), None, {}, self.outer()), ({}, []))
+
+    def test_live_only_it_collapses_too_and_its_cells_open_nothing(self):
+        from for_loop_visualizer import LoopToggle
+        visualizer_utils.set_live_only(True)
+        model, commands = update(click(LoopToggle(line=3)), None, {}, self.outer())
+        out = visualize(self.outer(), model)
+        self.assertEqual((model['loops'], commands, nested_tables(out), events_in(out)),
+                         ({'3': False}, [], [], []))
+
+    def test_collapsing_saves_on_the_loops_slot_and_a_fresh_model_reads_it(self):
+        from for_loop_visualizer import LoopToggle
+        update(click(LoopToggle(line=3)), None, {}, self.outer())
+        self.assertEqual(saved(), ([{'expr': self.LABEL, 'folded': True}], True))
+        model = init_model(self.outer(), slots_config=[{'expr': self.LABEL, 'folded': True}], config_path=[])
+        self.assertEqual(model.get('loops'), {'3': False})
+
+
+def collapsed_cell(program, columns, rows, targets=('item2',)):
+    """The collapsed cell of the one outer iteration of `program` -- an outer
+    loop on its first unindented loop header, the inner loop on its first
+    indented one -- the inner loop's columns and rows as given."""
+    tree = ast.parse(program)
+    loops = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While))]
+    outer = next(n for n in loops if n.col_offset == 0)
+    inner = next(n for n in loops if n.col_offset == 4)
+    lines = program.splitlines()
+    inner_table = table(line=inner.lineno, end_line=inner.end_lineno, indent='    ', body_indent='        ',
+                        columns=columns, rows=rows, values=(), targets=targets,
+                        body_lines=(inner.body[0].lineno, inner.end_lineno), init=(None,) * len(columns),
+                        source=tuple(lines[inner.lineno - 1:inner.end_lineno]), program=program)
+    loop = ForLoopColumn(lines[inner.lineno - 1].strip().rstrip(':'), span=(inner.lineno, inner.end_lineno),
+                         indent='    ', loop=True)
+    outer_table = table(line=outer.lineno, end_line=outer.end_lineno, columns=(bound('item'), loop),
+                        rows=(('[1, 2]', '2 iterations'),), values=(([1, 2], inner_table),), targets=('item',),
+                        body_lines=(outer.body[0].lineno, outer.end_lineno), init=(None, None),
+                        source=tuple(lines[outer.lineno - 1:outer.end_lineno]), program=program)
+    return iteration_rows(visualize(outer_table, {'loops': {str(inner.lineno): False}}))[0][-1]
+
+
+class TestACollapsedLoopSaysWhatItLeftBehind(unittest.TestCase):
+    """A collapsed loop column's cell says what the inner loop left behind,
+    whatever its logic: how it ended -- ran out after so many iterations, or
+    broke at one -- and the last value of each name it sets that outlives
+    it: one carried from one iteration to the next, one read outside it, or
+    one nothing reads yet. A name only read inside the loop is its scratch.
+    The loop's own variable is shown only when read outside it."""
+
+    def test_a_name_only_read_inside_the_loop_is_scratch(self):
+        program = ('x = [[1, 2], [3]]\ntotal = 0\nfor item in x:\n    for item2 in item:\n'
+                   '        y = item2 * 2\n        total += y\n')
+        columns = (bound('item2'), statement('y = item2 * 2', 5, 'y', indent='        '),
+                   statement('total += y', 6, 'total', accumulator=True, indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '2', '2'), ('2', '4', '6'))),
+                         '2 iterations · total = 6')
+
+    def test_a_name_read_after_it_is_shown(self):
+        program = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        last = item2\n    print(last)\n'
+        columns = (bound('item2'), statement('last = item2', 4, 'last', indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '1'), ('2', '2'))), '2 iterations · last = 2')
+
+    def test_a_name_nothing_reads_yet_is_shown(self):
+        program = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        match = item2\n'
+        columns = (bound('item2'), statement('match = item2', 4, 'match', indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '1'), ('2', '2'))), '2 iterations · match = 2')
+
+    def test_a_name_read_before_it_in_the_outer_loop_is_read_by_the_next_pass(self):
+        program = ('x = [[1, 2], [3]]\nbest = 0\nfor item in x:\n    print(best)\n    for item2 in item:\n'
+                   '        best = item2\n')
+        columns = (bound('item2'), statement('best = item2', 6, 'best', indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '1'), ('2', '2'))), '2 iterations · best = 2')
+
+    def test_its_own_variable_is_shown_only_when_read_outside_it(self):
+        counting = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        count2 += 1\n'
+        count = statement('count2 += 1', 4, 'count2', accumulator=True, indent='        ')
+        read = 'x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        pass\n    print(item2)\n'
+        self.assertEqual((collapsed_cell(counting, (bound('item2'), count), (('1', '1'), ('2', '2'))),
+                          collapsed_cell(read, (bound('item2'),), (('1',), ('2',)))),
+                         ('2 iterations · count2 = 2', '2 iterations · item2 = 2'))
+
+    BREAKING = ('x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        if item2 > 1:\n'
+                '            break\n    print(item2)\n')
+    BREAK_PATH = ((4, 0, 'if item2 > 1', 5, 5),)
+
+    def breaking(self, rows):
+        columns = (bound('item2'), statement('item2 > 1', 4, cond=True, path=self.BREAK_PATH, indent='        '),
+                   ForLoopColumn('break', span=(5, 5), path=self.BREAK_PATH, indent='            ', placeholder=True))
+        return collapsed_cell(self.BREAKING, columns, rows)
+
+    def test_a_break_in_the_branch_its_last_iteration_took_says_where_it_broke(self):
+        self.assertEqual(self.breaking((('1', 'False', None), ('2', 'True', None))), 'broke at 1 · item2 = 2')
+
+    def test_a_break_in_a_branch_its_last_iteration_didnt_take_ran_out(self):
+        self.assertEqual(self.breaking((('1', 'False', None), ('2', 'False', None))), '2 iterations · item2 = 2')
+
+    def test_a_break_sharing_its_branch_with_a_column_still_counts(self):
+        program = ('x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        if item2 > 1:\n'
+                   '            found = item2\n            break\n')
+        path = ((4, 0, 'if item2 > 1', 5, 6),)
+        columns = (bound('item2'), statement('item2 > 1', 4, cond=True, path=path, indent='        '),
+                   statement('found = item2', 5, 'found', path=path, indent='            '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', 'False', None), ('2', 'True', '2'))),
+                         'broke at 1 · found = 2')
+
+    def test_a_break_in_no_branch_breaks_on_the_first_iteration(self):
+        program = ('x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        found = item2\n'
+                   '        break\n')
+        columns = (bound('item2'), statement('found = item2', 4, 'found', indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '1'),)), 'broke at 0 · found = 1')
+
+    def test_a_break_in_a_loop_inside_it_is_that_loops(self):
+        program = ('x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        for z in item2:\n'
+                   '            break\n        n = item2\n')
+        columns = (bound('item2'), ForLoopColumn('for z in item2', span=(4, 5), indent='        ', loop=True),
+                   statement('n = item2', 6, 'n', indent='        '))
+        self.assertEqual(collapsed_cell(program, columns, (('1', '0 iterations', '1'),)), '1 iteration · n = 1')
+
+    def test_it_shows_three_names_at_most_and_shortens_long_values(self):
+        program = ('x = [[1, 2], [3]]\nfor item in x:\n    for item2 in item:\n        a = item2\n'
+                   "        b = 'x' * 40\n        c = item2\n        d = item2\n")
+        columns = (bound('item2'),) + tuple(statement(f'{n} = ...', line, n, indent='        ')
+                                            for n, line in (('a', 4), ('b', 5), ('c', 6), ('d', 7)))
+        long = repr('x' * 40)
+        self.assertEqual(collapsed_cell(program, columns, (('1', '1', long, '1', '1'),)),
+                         f"1 iteration · a = 1, b = {long[:29]}…, c = 1, +1 more")
+
+    def test_with_no_source_to_read_it_shows_only_what_it_carries_across_iterations(self):
+        # TestCollapsingANestedLoop's tables carry no program.
+        self.assertEqual([row[-1] for row in iteration_rows(visualize(TestCollapsingANestedLoop.outer(),
+                                                                      {'loops': {'3': False}}))],
+                         ['2 iterations · total = 3', '1 iteration · total = 6'])
 
 
 class TestUpdate(unittest.TestCase):
@@ -4419,6 +4693,28 @@ answer = (result, element)
         source = "for a, (b, c) in [(1, (2, 3))]:\n    answer = (b, obj.b) # b"
         _, rewritten, _ = self.rewrite(source, 'item', name='b')
         self.assertEqual(rewritten, "for a, (item, c) in [(1, (2, 3))]:\n    answer = (item, obj.b) # b")
+
+    def nested_rename(self, source, text):
+        t = plain(line=2, end_line=len(source.splitlines()), targets=('v',), columns=(bound('v'),),
+                  defined=frozenset({'x', 'item', 'v', 'w', 'last'}), source=tuple(source.splitlines()[1:]),
+                  program=source)
+        model, _ = update(click(ColumnClick(0, 'v'), detail=2), None, {}, t)
+        model, _ = update(typed(text), None, model, t)
+        model, commands = update(key('Enter'), None, model, t)
+        return model, applied(source, commands)
+
+    def test_a_loop_in_another_loops_body_renames_its_name_and_the_reads_in_its_body(self):
+        source = 'for item in x:\n    for v in item:\n        w = v * 2\n'
+        model, rewritten = self.nested_rename(source, 'val')
+        self.assertEqual((model['editing_column'], rewritten),
+                         (None, 'for item in x:\n    for val in item:\n        w = val * 2\n'))
+
+    def test_a_nested_rename_read_after_the_loop_or_onto_a_name_in_use_stays_open(self):
+        for source, text in (('for item in x:\n    for v in item:\n        w = v\n    last = v\n', 'val'),
+                             ('for item in x:\n    for v in item:\n        w = v\n', 'item')):
+            with self.subTest(source=source, text=text):
+                model, rewritten = self.nested_rename(source, text)
+                self.assertEqual((model['editing_column'], rewritten), (0, source))
 
     def test_iterable_preserves_multiline_header_and_one_line_body(self):
         source = 'for element in (\n    [1, 2]\n): answer = element # keep'
